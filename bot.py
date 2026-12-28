@@ -2380,3 +2380,748 @@ class SkyFleetController:
             if sorted(str(x) for x in unassigned) != expected:
                 errors.append("unassigned_mismatch")
         return errors
+
+    # ------------------------------------------------------------------
+    # M1: Safety-first execution layer
+    # ------------------------------------------------------------------
+
+    # M1 safety-first execution constants
+    M1_MIN_BATTERY_AFTER = 0.10
+    M1_RADIUS_EPS = 0.05
+    M1_STORM_CHECK_PAD = 0.50
+    M1_NFZ_CHECK_PAD = 0.05
+    M1_RETURN_ENERGY_FACTOR = 1.35
+    M1_RETURN_ENERGY_BUFFER = 0.50
+    M1_RETURN_STORM_FACTOR = 3.0
+    M1_RETURN_NFZ_FACTOR = 2.0
+    M1_DETOUR_CLEARANCE = 35.0
+    M1_DETOUR_ANGLES = 12
+    M1_RADIUS_TRIGGER_EPS = 0.20
+
+    def _m1_decide(self, state: dict) -> list[dict]:
+        """M1 safety-first control: every-tick plan + state machine + safety guard."""
+        actions: list[dict] = []
+        claimed_orders: set[str] = set()
+        try:
+            plan = self._plan_assignments(state)
+        except Exception:
+            plan = {"tasks": {}}
+        tasks = plan.get("tasks", {}) if isinstance(plan, dict) else {}
+
+        for drone in state.get("drones", []):
+            if drone.get("crashed"):
+                continue
+            did = str(drone.get("id"))
+            task = tasks.get(did) if isinstance(tasks, dict) else None
+            action = None
+            try:
+                desired = self._m1_task_action(drone, task, state)
+                safe = self._m1_apply_safety(drone, desired, state)
+                guarded = self._m1_guard_action(drone, safe, state, claimed_orders)
+                if guarded is None:
+                    fallback = self._m1_safe_fallback_action(drone, state)
+                    guarded = self._m1_guard_action(drone, fallback, state, claimed_orders)
+                if guarded is None:
+                    guarded = self._m1_last_resort_action(drone, state)
+                if guarded is not None:
+                    action = guarded
+                    action["drone_id"] = did
+                    if action.get("type") == "LOAD":
+                        for oid in action.get("order_ids", []):
+                            claimed_orders.add(str(oid))
+            except Exception:
+                action = None
+            if action is None:
+                try:
+                    fallback = self._m1_safe_fallback_action(drone, state)
+                    fallback = self._m1_apply_safety(drone, fallback, state)
+                    guarded = self._m1_guard_action(drone, fallback, state, claimed_orders)
+                    if guarded is None:
+                        guarded = self._m1_last_resort_action(drone, state)
+                    if guarded is not None:
+                        guarded["drone_id"] = did
+                        action = guarded
+                        if action.get("type") == "LOAD":
+                            for oid in action.get("order_ids", []):
+                                claimed_orders.add(str(oid))
+                except Exception:
+                    action = None
+            if action is not None:
+                actions.append(action)
+
+        return actions
+
+    def _m1_active_nfzs(self, state: dict) -> list[dict]:
+        return self._active_nfzs_at(state, int(state.get("tick", 0)))
+
+    def _m1_padded_storms(self, state: dict) -> list[dict]:
+        out: list[dict] = []
+        for s in sorted(state.get("storms", []), key=lambda q: str(q.get("id", ""))):
+            c = dict(s)
+            c["radius"] = float(c.get("radius", 0.0)) + self.M1_STORM_CHECK_PAD
+            out.append(c)
+        return out
+
+    def _m1_padded_nfzs(self, state: dict) -> list[dict]:
+        out: list[dict] = []
+        for z in sorted(self._m1_active_nfzs(state), key=lambda q: str(q.get("id", ""))):
+            c = dict(z)
+            c["radius"] = float(c.get("radius", 0.0)) + self.M1_NFZ_CHECK_PAD
+            c["status"] = "ACTIVE"
+            out.append(c)
+        return out
+
+    def _m1_energy_to_hub(self, x: float, y: float, payload_weight: float, drone: dict, hub: dict, state: dict) -> float:
+        hx = float(hub.get("x", 0.0))
+        hy = float(hub.get("y", 0.0))
+        dist = max(0.0, distance(x, y, hx, hy) - (HUB_DOCK_RADIUS - self.M1_RADIUS_EPS))
+        if dist <= 1e-9:
+            return 0.0
+        spec = DRONE_SPECS.get(str(drone.get("drone_class", "SCOUT")), DRONE_SPECS["SCOUT"])
+        max_speed = max(1.0, float(drone.get("max_speed", spec["max_speed"])))
+        base_drain = float(spec["base_drain"])
+        speed = max(1.0, max_speed * 0.85)  # conservative wind headroom
+        drain_mult = 1.0
+        padded_storms = self._m1_padded_storms(state)
+        padded_nfzs = self._m1_padded_nfzs(state)
+        if padded_storms and intersects_storm(x, y, hx, hy, padded_storms):
+            speed *= STORM_SPEED_MULT
+            drain_mult *= STORM_BATTERY_MULT
+        for z in padded_nfzs:
+            if segment_intersects_circle(
+                x, y, hx, hy, float(z.get("x", 0.0)), float(z.get("y", 0.0)), float(z.get("radius", 0.0))
+            ):
+                speed *= NFZ_SPEED_MULT
+                drain_mult *= self.M1_RETURN_NFZ_FACTOR
+                break
+        ticks = max(1, int(math.ceil(dist / max(1.0, speed))))
+        step = dist / ticks
+        per_tick = (base_drain + DIST_DRAIN_COEFF * step + WEIGHT_DRAIN_COEFF * max(0.0, payload_weight)) * drain_mult
+        return ticks * per_tick * self.M1_RETURN_ENERGY_FACTOR + self.M1_RETURN_ENERGY_BUFFER
+
+    def _m1_min_hub_energy(self, x: float, y: float, payload_weight: float, drone: dict, state: dict) -> tuple[float, dict | None]:
+        hubs = state.get("hubs") or self.hub_list
+        best_cost = None
+        best_hub = None
+        for h in sorted(hubs, key=lambda q: str(q.get("id", ""))):
+            cost = self._m1_energy_to_hub(x, y, payload_weight, drone, h, state)
+            if best_cost is None or cost < best_cost - 1e-12:
+                best_cost = cost
+                best_hub = h
+        if best_cost is None:
+            return 0.0, None
+        return best_cost, best_hub
+
+    def _m1_pick_return_hub(self, drone: dict, state: dict) -> dict | None:
+        hubs = state.get("hubs") or self.hub_list
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        payload = float(drone.get("payload_weight", 0.0))
+        battery = float(drone.get("battery", 0.0))
+        best_any = None
+        best_any_cost = None
+        best_powered = None
+        best_powered_cost = None
+        for h in sorted(hubs, key=lambda q: str(q.get("id", ""))):
+            cost = self._m1_energy_to_hub(x, y, payload, drone, h, state)
+            if best_any_cost is None or cost < best_any_cost - 1e-12:
+                best_any_cost = cost
+                best_any = h
+            if str(h.get("power_status", "ONLINE")) != "OUTAGE":
+                if best_powered_cost is None or cost < best_powered_cost - 1e-12:
+                    best_powered_cost = cost
+                    best_powered = h
+        if best_powered is not None and best_powered_cost is not None:
+            if best_powered_cost <= max(0.0, battery - self.M1_MIN_BATTERY_AFTER):
+                return best_powered
+        return best_any if best_any is not None else best_powered
+
+    def _m1_simulate_action(self, drone: dict, action: dict, state: dict, padded_storms: list[dict], padded_nfzs: list[dict]) -> dict:
+        hubs = state.get("hubs") or self.hub_list
+        wind = state.get("wind") or {"vx": 0.0, "vy": 0.0}
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        battery = float(drone.get("battery", 0.0))
+        payload = float(drone.get("payload_weight", 0.0))
+        atype = str(action.get("type", "IDLE")).upper() if isinstance(action, dict) else "IDLE"
+        out = {
+            "type": atype,
+            "new_x": x,
+            "new_y": y,
+            "battery_after": battery,
+            "payload_after": payload,
+            "crashed": False,
+            "nfz_hit": False,
+            "storm_hit": False,
+            "drain": 0.0,
+            "invalid": False,
+        }
+        if atype == "MOVE":
+            tx = action.get("x")
+            ty = action.get("y")
+            if (
+                isinstance(tx, bool)
+                or isinstance(ty, bool)
+                or not isinstance(tx, (int, float))
+                or not isinstance(ty, (int, float))
+            ):
+                out["invalid"] = True
+                return out
+            tx_f = float(tx)
+            ty_f = float(ty)
+            if not (math.isfinite(tx_f) and math.isfinite(ty_f)):
+                out["invalid"] = True
+                return out
+            if not (0.0 <= tx_f <= self.map_size and 0.0 <= ty_f <= self.map_size):
+                out["invalid"] = True
+                return out
+            sim = self._simulate_move(drone, tx_f, ty_f, wind, padded_storms, padded_nfzs)
+            nx = sim["new_x"]
+            ny = sim["new_y"]
+            drain = float(sim["drain"])
+            new_bat, crashed = self._apply_battery_drain(battery, drain, nx, ny, hubs)
+            out.update(
+                {
+                    "new_x": nx,
+                    "new_y": ny,
+                    "battery_after": new_bat,
+                    "crashed": crashed,
+                    "nfz_hit": sim["nfz_hit_id"] is not None,
+                    "storm_hit": bool(sim["storm_hit"] or sim["storm_start"]),
+                    "drain": drain,
+                }
+            )
+            return out
+        if atype == "IDLE":
+            drain, nfz_v = self._stationary_drain(x, y, hubs, padded_storms, padded_nfzs, "idle")
+            new_bat, crashed = self._apply_battery_drain(battery, drain, x, y, hubs)
+            out.update(
+                {
+                    "battery_after": new_bat,
+                    "crashed": crashed,
+                    "nfz_hit": bool(nfz_v),
+                    "storm_hit": in_storm(x, y, padded_storms),
+                    "drain": drain,
+                }
+            )
+            return out
+        if atype == "DELIVER":
+            drain, nfz_v = self._stationary_drain(x, y, hubs, padded_storms, padded_nfzs, "deliver")
+            new_bat, crashed = self._apply_battery_drain(battery, drain, x, y, hubs)
+            payload_after = payload
+            oid = str(action.get("order_id", ""))
+            orders_by_id = {str(o.get("id")): o for o in state.get("orders", [])}
+            o = orders_by_id.get(oid)
+            if o is not None and oid in [str(c) for c in drone.get("cargo", [])] and o.get("status") == "LOADED":
+                payload_after = max(0.0, round(payload - float(o.get("weight", 0.0)), 4))
+            out.update(
+                {
+                    "battery_after": new_bat,
+                    "payload_after": payload_after,
+                    "crashed": crashed,
+                    "nfz_hit": bool(nfz_v),
+                    "storm_hit": in_storm(x, y, padded_storms),
+                    "drain": drain,
+                }
+            )
+            return out
+        if atype == "LOAD":
+            payload_after = payload
+            hub_id = str(action.get("hub_id", ""))
+            orders_by_id = {str(o.get("id")): o for o in state.get("orders", [])}
+            max_payload = float(drone.get("max_payload", 0.0))
+            add = 0.0
+            for oid_raw in action.get("order_ids", []) if isinstance(action.get("order_ids"), list) else []:
+                oid = str(oid_raw)
+                o = orders_by_id.get(oid)
+                if o is not None and o.get("status") == "AVAILABLE" and str(o.get("hub_id")) == hub_id:
+                    w = float(o.get("weight", 0.0))
+                    if payload + add + w <= max_payload + 1e-6:
+                        add += w
+            payload_after = min(max_payload, payload + add)
+            out["payload_after"] = payload_after
+            return out
+        if atype in ("UNLOAD", "CHARGE"):
+            return out
+        out["invalid"] = True
+        return out
+
+    def _m1_choose_move_target(
+        self,
+        drone: dict,
+        state: dict,
+        desired_x: float,
+        desired_y: float,
+        enforce_return_invariant: bool,
+        avoid_storm: bool = True,
+    ) -> dict | None:
+        x0 = float(drone.get("x", 0.0))
+        y0 = float(drone.get("y", 0.0))
+        battery = float(drone.get("battery", 0.0))
+        payload = float(drone.get("payload_weight", 0.0))
+        map_size = float(state.get("map_size", self.map_size))
+        map_size = self.map_size if map_size <= 0.0 else map_size
+        storms = self._m1_padded_storms(state)
+        nfzs = self._m1_padded_nfzs(state)
+        hubs = state.get("hubs") or self.hub_list
+        wind = state.get("wind") or {"vx": 0.0, "vy": 0.0}
+        reserve = self._reserve_margin(drone)
+
+        dx = max(0.0, min(map_size, float(desired_x)))
+        dy = max(0.0, min(map_size, float(desired_y)))
+        candidates: list[tuple[float, float]] = []
+        seen: set[tuple[float, float]] = set()
+
+        def add_candidate(tx: float, ty: float) -> None:
+            if not (math.isfinite(tx) and math.isfinite(ty)):
+                return
+            cx = max(0.0, min(map_size, float(tx)))
+            cy = max(0.0, min(map_size, float(ty)))
+            key = (round(cx, 4), round(cy, 4))
+            if key in seen:
+                return
+            seen.add(key)
+            candidates.append((cx, cy))
+
+        add_candidate(dx, dy)
+        start_in_nfz = in_nfz(x0, y0, nfzs)
+        start_in_storm = in_storm(x0, y0, storms)
+
+        blockers: list[tuple[float, float, float]] = []
+        for z in nfzs:
+            zx = float(z.get("x", 0.0))
+            zy = float(z.get("y", 0.0))
+            zr = float(z.get("radius", 0.0))
+            inside = math.hypot(x0 - zx, y0 - zy) <= zr
+            crosses = segment_intersects_circle(x0, y0, dx, dy, zx, zy, zr)
+            if inside or crosses:
+                blockers.append((zx, zy, zr))
+        for s in storms:
+            sx = float(s.get("x", 0.0))
+            sy = float(s.get("y", 0.0))
+            sr = float(s.get("radius", 0.0))
+            inside = math.hypot(x0 - sx, y0 - sy) <= sr
+            crosses = segment_intersects_circle(x0, y0, dx, dy, sx, sy, sr)
+            if inside or crosses:
+                blockers.append((sx, sy, sr))
+
+        for bx, by, br in blockers:
+            for i in range(self.M1_DETOUR_ANGLES):
+                ang = 2.0 * math.pi * i / float(self.M1_DETOUR_ANGLES)
+                rr = br + self.M1_DETOUR_CLEARANCE
+                add_candidate(bx + rr * math.cos(ang), by + rr * math.sin(ang))
+
+        best_action = None
+        best_key = None
+        for tx, ty in candidates:
+            sim = self._simulate_move(drone, tx, ty, wind, storms, nfzs)
+            nx = float(sim["new_x"])
+            ny = float(sim["new_y"])
+            drain = float(sim["drain"])
+            new_bat, crashed = self._apply_battery_drain(battery, drain, nx, ny, hubs)
+            if crashed or new_bat <= self.M1_MIN_BATTERY_AFTER:
+                continue
+            nfz_hit = sim["nfz_hit_id"] is not None
+            if nfz_hit and not start_in_nfz:
+                continue
+            nfz_key = 0
+            if start_in_nfz:
+                nfz_key = 1 if in_nfz(nx, ny, nfzs) else 0
+            storm_hit = bool(sim["storm_hit"] or sim["storm_start"] or in_storm(nx, ny, storms))
+            storm_key = 1 if storm_hit else 0
+            if enforce_return_invariant:
+                energy_hub, _hub = self._m1_min_hub_energy(nx, ny, payload, drone, state)
+                if new_bat + 1e-9 < energy_hub + reserve:
+                    continue
+            rem = distance(nx, ny, dx, dy)
+            if avoid_storm:
+                key = (nfz_key, storm_key, round(rem, 6), round(-new_bat, 6), round(tx, 6), round(ty, 6))
+            else:
+                key = (nfz_key, round(rem, 6), storm_key, round(-new_bat, 6), round(tx, 6), round(ty, 6))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_action = {"type": "MOVE", "x": float(tx), "y": float(ty)}
+        return best_action
+
+    def _m1_choose_return_action(self, drone: dict, state: dict) -> dict | None:
+        hubs = state.get("hubs") or self.hub_list
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        battery = float(drone.get("battery", 0.0))
+        max_battery = float(drone.get("max_battery", 0.0))
+        current_hub = self._hub_at(x, y, hubs)
+        target_hub = self._m1_pick_return_hub(drone, state)
+        if target_hub is None:
+            if current_hub is not None:
+                return {"type": "IDLE"}
+            return None
+        if current_hub is not None and str(current_hub.get("id")) == str(target_hub.get("id")):
+            if str(current_hub.get("power_status", "ONLINE")) != "OUTAGE":
+                if battery < max_battery - 1e-6:
+                    return {"type": "CHARGE", "hub_id": str(current_hub.get("id"))}
+                return {"type": "IDLE"}
+            return {"type": "IDLE"}
+        move = self._m1_choose_move_target(
+            drone,
+            state,
+            float(target_hub.get("x", 0.0)),
+            float(target_hub.get("y", 0.0)),
+            enforce_return_invariant=False,
+            avoid_storm=False,
+        )
+        if move is not None:
+            return move
+        if current_hub is not None:
+            return {"type": "IDLE"}
+        return None
+
+    def _m1_cargo_action(self, drone: dict, task_order_ids: list[str], state: dict) -> dict | None:
+        orders_by_id = {str(o.get("id")): o for o in state.get("orders", [])}
+        cargo = [str(c) for c in drone.get("cargo", [])]
+        cargo_set = set(cargo)
+        ordered_ids: list[str] = []
+        for oid in task_order_ids:
+            if oid in cargo_set and oid not in ordered_ids:
+                ordered_ids.append(oid)
+        for oid in sorted(cargo):
+            if oid not in ordered_ids:
+                ordered_ids.append(oid)
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        for oid in ordered_ids:
+            o = orders_by_id.get(oid)
+            if o is None or o.get("status") != "LOADED":
+                continue
+            ox = float(o.get("x", 0.0))
+            oy = float(o.get("y", 0.0))
+            if distance(x, y, ox, oy) <= DELIVERY_RADIUS - self.M1_RADIUS_TRIGGER_EPS:
+                return {"type": "DELIVER", "order_id": oid}
+            return {"type": "MOVE", "x": ox, "y": oy}
+        return None
+
+    def _m1_task_action(self, drone: dict, task: dict | None, state: dict) -> dict | None:
+        if not isinstance(task, dict):
+            return self._m1_safe_fallback_action(drone, state)
+        mode = str(task.get("mode", "idle"))
+        orders_by_id = {str(o.get("id")): o for o in state.get("orders", [])}
+        hubs = state.get("hubs") or self.hub_list
+        hub_map = {str(h.get("id")): h for h in hubs}
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        battery = float(drone.get("battery", 0.0))
+        max_battery = float(drone.get("max_battery", 0.0))
+        cargo = [str(c) for c in drone.get("cargo", [])]
+        task_order_ids = [str(o) for o in task.get("order_ids", [])] if isinstance(task.get("order_ids"), list) else []
+
+        if mode == "pickup_deliver":
+            if cargo:
+                act = self._m1_cargo_action(drone, task_order_ids, state)
+                if act is not None:
+                    return act
+            hub = None
+            steps = task.get("steps", [])
+            if isinstance(steps, list):
+                for st in steps:
+                    if isinstance(st, dict) and st.get("hub_id") is not None:
+                        hub = hub_map.get(str(st.get("hub_id")))
+                        if hub is not None:
+                            break
+            if hub is None:
+                for oid in task_order_ids:
+                    o = orders_by_id.get(oid)
+                    if o is not None:
+                        hub = hub_map.get(str(o.get("hub_id")))
+                        if hub is not None:
+                            break
+            if hub is None:
+                return self._m1_safe_fallback_action(drone, state)
+            hx = float(hub.get("x", 0.0))
+            hy = float(hub.get("y", 0.0))
+            if distance(x, y, hx, hy) <= HUB_DOCK_RADIUS - self.M1_RADIUS_TRIGGER_EPS:
+                hub_id = str(hub.get("id"))
+                loadable: list[str] = []
+                for oid in task_order_ids:
+                    o = orders_by_id.get(oid)
+                    if (
+                        o is not None
+                        and o.get("status") == "AVAILABLE"
+                        and str(o.get("hub_id")) == hub_id
+                        and oid not in loadable
+                    ):
+                        loadable.append(oid)
+                if loadable:
+                    return {"type": "LOAD", "hub_id": hub_id, "order_ids": loadable}
+                return self._m1_safe_fallback_action(drone, state)
+            return {"type": "MOVE", "x": hx, "y": hy}
+
+        if mode == "deliver_cargo":
+            act = self._m1_cargo_action(drone, task_order_ids, state)
+            if act is not None:
+                return act
+            return self._m1_safe_fallback_action(drone, state)
+
+        if mode == "charge":
+            hub = None
+            steps = task.get("steps", [])
+            if isinstance(steps, list):
+                for st in steps:
+                    if isinstance(st, dict) and st.get("hub_id") is not None:
+                        hub = hub_map.get(str(st.get("hub_id")))
+                        if hub is not None:
+                            break
+            if hub is None:
+                hub = self._m1_pick_return_hub(drone, state)
+            if hub is None:
+                return {"type": "IDLE"}
+            hx = float(hub.get("x", 0.0))
+            hy = float(hub.get("y", 0.0))
+            if distance(x, y, hx, hy) <= HUB_DOCK_RADIUS - self.M1_RADIUS_TRIGGER_EPS:
+                if str(hub.get("power_status", "ONLINE")) != "OUTAGE":
+                    if battery < max_battery - 1e-6:
+                        return {"type": "CHARGE", "hub_id": str(hub.get("id"))}
+                    return {"type": "IDLE"}
+                alt = None
+                for h in sorted(hubs, key=lambda q: str(q.get("id", ""))):
+                    if str(h.get("power_status", "ONLINE")) == "OUTAGE":
+                        continue
+                    if str(h.get("id")) == str(hub.get("id")):
+                        continue
+                    if alt is None or distance(x, y, float(h.get("x", 0.0)), float(h.get("y", 0.0))) < distance(
+                        x, y, float(alt.get("x", 0.0)), float(alt.get("y", 0.0))
+                    ):
+                        alt = h
+                if alt is not None:
+                    return {"type": "MOVE", "x": float(alt.get("x", 0.0)), "y": float(alt.get("y", 0.0))}
+                return {"type": "IDLE"}
+            return {"type": "MOVE", "x": hx, "y": hy}
+
+        if mode == "idle":
+            if self._hub_at(x, y, hubs) is not None:
+                return {"type": "IDLE"}
+            hub = self._m1_pick_return_hub(drone, state)
+            if hub is not None:
+                return {"type": "MOVE", "x": float(hub.get("x", 0.0)), "y": float(hub.get("y", 0.0))}
+            return {"type": "IDLE"}
+
+        return self._m1_safe_fallback_action(drone, state)
+
+    def _m1_apply_safety(self, drone: dict, action: dict | None, state: dict) -> dict | None:
+        if not isinstance(action, dict):
+            return self._m1_safe_fallback_action(drone, state)
+        atype = str(action.get("type", "IDLE")).upper()
+        hubs = state.get("hubs") or self.hub_list
+        hub_map = {str(h.get("id")): h for h in hubs}
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        battery = float(drone.get("battery", 0.0))
+        max_battery = float(drone.get("max_battery", 0.0))
+        payload = float(drone.get("payload_weight", 0.0))
+        padded_storms = self._m1_padded_storms(state)
+        padded_nfzs = self._m1_padded_nfzs(state)
+        current_hub = self._hub_at(x, y, hubs)
+
+        if atype == "MOVE":
+            tx = action.get("x")
+            ty = action.get("y")
+            if (
+                isinstance(tx, bool)
+                or isinstance(ty, bool)
+                or not isinstance(tx, (int, float))
+                or not isinstance(ty, (int, float))
+            ):
+                return self._m1_choose_return_action(drone, state) or self._m1_safe_fallback_action(drone, state)
+            tx_f = float(tx)
+            ty_f = float(ty)
+            if not (math.isfinite(tx_f) and math.isfinite(ty_f)):
+                return self._m1_choose_return_action(drone, state) or self._m1_safe_fallback_action(drone, state)
+            move = self._m1_choose_move_target(drone, state, tx_f, ty_f, enforce_return_invariant=True)
+            if move is not None:
+                return move
+            return self._m1_choose_return_action(drone, state) or self._m1_safe_fallback_action(drone, state)
+
+        if atype == "CHARGE":
+            hub = hub_map.get(str(action.get("hub_id", "")))
+            if hub is None or distance(x, y, float(hub.get("x", 0.0)), float(hub.get("y", 0.0))) > HUB_DOCK_RADIUS - self.M1_RADIUS_EPS:
+                return self._m1_safe_fallback_action(drone, state)
+            if str(hub.get("power_status", "ONLINE")) == "OUTAGE":
+                return self._m1_choose_return_action(drone, state) or {"type": "IDLE"}
+            return {"type": "CHARGE", "hub_id": str(hub.get("id"))}
+
+        if atype in ("IDLE", "DELIVER") and current_hub is None and in_nfz(x, y, padded_nfzs):
+            target_hub = self._m1_pick_return_hub(drone, state)
+            if target_hub is not None:
+                esc = self._m1_choose_move_target(
+                    drone,
+                    state,
+                    float(target_hub.get("x", 0.0)),
+                    float(target_hub.get("y", 0.0)),
+                    enforce_return_invariant=False,
+                    avoid_storm=False,
+                )
+                if esc is not None:
+                    return esc
+            esc = self._m1_choose_move_target(drone, state, x + 200.0, y + 200.0, enforce_return_invariant=False)
+            if esc is not None:
+                return esc
+
+        sim = self._m1_simulate_action(drone, action, state, padded_storms, padded_nfzs)
+        if sim.get("invalid"):
+            return self._m1_safe_fallback_action(drone, state)
+        if sim.get("crashed") or float(sim.get("battery_after", 0.0)) <= self.M1_MIN_BATTERY_AFTER:
+            return self._m1_choose_return_action(drone, state) or self._m1_safe_fallback_action(drone, state)
+
+        if atype == "IDLE" and current_hub is None:
+            energy_hub, _ = self._m1_min_hub_energy(x, y, payload, drone, state)
+            if float(sim.get("battery_after", 0.0)) + 1e-9 < energy_hub + self._reserve_margin(drone):
+                return self._m1_choose_return_action(drone, state) or action
+        if atype == "DELIVER" and current_hub is None:
+            energy_hub, _ = self._m1_min_hub_energy(x, y, float(sim.get("payload_after", payload)), drone, state)
+            if float(sim.get("battery_after", 0.0)) + 1e-9 < energy_hub + self._reserve_margin(drone):
+                return self._m1_choose_return_action(drone, state) or action
+        if atype == "IDLE" and in_nfz(x, y, padded_nfzs) and current_hub is None:
+            return self._m1_choose_return_action(drone, state) or action
+        if atype == "DELIVER" and in_nfz(x, y, padded_nfzs) and current_hub is None:
+            return self._m1_choose_return_action(drone, state) or action
+        return action
+
+    def _m1_guard_action(self, drone: dict, action: dict | None, state: dict, claimed_orders: set[str]) -> dict | None:
+        if not isinstance(action, dict):
+            return None
+        atype = str(action.get("type", "")).upper()
+        hubs = state.get("hubs") or self.hub_list
+        hub_map = {str(h.get("id")): h for h in hubs}
+        orders_by_id = {str(o.get("id")): o for o in state.get("orders", [])}
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        cargo = [str(c) for c in drone.get("cargo", [])]
+
+        if atype == "MOVE":
+            tx = action.get("x")
+            ty = action.get("y")
+            if (
+                isinstance(tx, bool)
+                or isinstance(ty, bool)
+                or not isinstance(tx, (int, float))
+                or not isinstance(ty, (int, float))
+            ):
+                return None
+            tx_f = float(tx)
+            ty_f = float(ty)
+            if not (math.isfinite(tx_f) and math.isfinite(ty_f)):
+                return None
+            if not (0.0 <= tx_f <= self.map_size and 0.0 <= ty_f <= self.map_size):
+                return None
+            return {"type": "MOVE", "x": tx_f, "y": ty_f}
+
+        if atype == "IDLE":
+            return {"type": "IDLE"}
+
+        if atype == "LOAD":
+            hub_id = str(action.get("hub_id", ""))
+            hub = hub_map.get(hub_id)
+            if hub is None:
+                return None
+            if distance(x, y, float(hub.get("x", 0.0)), float(hub.get("y", 0.0))) > HUB_DOCK_RADIUS - self.M1_RADIUS_EPS:
+                return None
+            raw_ids = action.get("order_ids")
+            if not isinstance(raw_ids, list) or len(raw_ids) == 0:
+                return None
+            accepted: list[str] = []
+            current_payload = float(drone.get("payload_weight", 0.0))
+            max_payload = float(drone.get("max_payload", 0.0))
+            for oid_raw in raw_ids:
+                oid = str(oid_raw)
+                if oid in accepted or oid in claimed_orders:
+                    continue
+                o = orders_by_id.get(oid)
+                if o is None or o.get("status") != "AVAILABLE":
+                    continue
+                if str(o.get("hub_id")) != hub_id:
+                    continue
+                w = float(o.get("weight", 0.0))
+                if current_payload + w > max_payload + 1e-9:
+                    continue
+                accepted.append(oid)
+                current_payload += w
+            if not accepted:
+                return None
+            return {"type": "LOAD", "hub_id": hub_id, "order_ids": accepted}
+
+        if atype == "UNLOAD":
+            hub_id = str(action.get("hub_id", ""))
+            hub = hub_map.get(hub_id)
+            if hub is None:
+                return None
+            if distance(x, y, float(hub.get("x", 0.0)), float(hub.get("y", 0.0))) > HUB_DOCK_RADIUS - self.M1_RADIUS_EPS:
+                return None
+            raw_ids = action.get("order_ids")
+            if not isinstance(raw_ids, list) or len(raw_ids) == 0:
+                return None
+            accepted: list[str] = []
+            for oid_raw in raw_ids:
+                oid = str(oid_raw)
+                o = orders_by_id.get(oid)
+                if oid in cargo and o is not None and o.get("status") == "LOADED" and oid not in accepted:
+                    accepted.append(oid)
+            if not accepted:
+                return None
+            return {"type": "UNLOAD", "hub_id": hub_id, "order_ids": accepted}
+
+        if atype == "DELIVER":
+            oid = str(action.get("order_id", ""))
+            o = orders_by_id.get(oid)
+            if o is None or o.get("status") != "LOADED" or oid not in cargo:
+                return None
+            if distance(x, y, float(o.get("x", 0.0)), float(o.get("y", 0.0))) > DELIVERY_RADIUS - self.M1_RADIUS_EPS:
+                return None
+            return {"type": "DELIVER", "order_id": oid}
+
+        if atype == "CHARGE":
+            hub_id = str(action.get("hub_id", ""))
+            hub = hub_map.get(hub_id)
+            if hub is None:
+                return None
+            if distance(x, y, float(hub.get("x", 0.0)), float(hub.get("y", 0.0))) > HUB_DOCK_RADIUS - self.M1_RADIUS_EPS:
+                return None
+            if str(hub.get("power_status", "ONLINE")) == "OUTAGE":
+                return None
+            return {"type": "CHARGE", "hub_id": hub_id}
+
+        return None
+
+    def _m1_safe_fallback_action(self, drone: dict, state: dict) -> dict:
+        hubs = state.get("hubs") or self.hub_list
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        if self._hub_at(x, y, hubs) is not None:
+            return {"type": "IDLE"}
+        act = self._m1_choose_return_action(drone, state)
+        if act is not None:
+            return act
+        return {"type": "IDLE"}
+
+    def _m1_last_resort_action(self, drone: dict, state: dict) -> dict:
+        hubs = state.get("hubs") or self.hub_list
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        battery = float(drone.get("battery", 0.0))
+        padded_storms = self._m1_padded_storms(state)
+        padded_nfzs = self._m1_padded_nfzs(state)
+        if self._hub_at(x, y, hubs) is not None:
+            return {"type": "IDLE"}
+        target = None
+        best_dist = None
+        for h in sorted(hubs, key=lambda q: str(q.get("id", ""))):
+            d = distance(x, y, float(h.get("x", 0.0)), float(h.get("y", 0.0)))
+            if best_dist is None or d < best_dist - 1e-9:
+                best_dist = d
+                target = h
+        options: list[dict] = []
+        if target is not None:
+            options.append({"type": "MOVE", "x": float(target.get("x", 0.0)), "y": float(target.get("y", 0.0))})
+        options.append({"type": "IDLE"})
+        for opt in options:
+            sim = self._m1_simulate_action(drone, opt, state, padded_storms, padded_nfzs)
+            if not sim.get("crashed") and float(sim.get("battery_after", 0.0)) > self.M1_MIN_BATTERY_AFTER:
+                return opt
+        return {"type": "IDLE"}
