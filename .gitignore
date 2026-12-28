@@ -3,3 +3,4 @@
 viewer/replay.json
 .DS_Store
 Thumbs.db
+local_tests/
