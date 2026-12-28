@@ -90,7 +90,8 @@ Note that a wall bounce also **flips the sign of that velocity component** (and 
 ### Phase tracking / inference (state does not expose surge timestamps)
 - **CALM:** radius = `base_radius`, no forecast change.
 - **CALM -> WARNING observed at tick `t_w`:** this is `warn_tick`, so infer `start_tick_est = t_w + 10`. During WARNING radius stays `base_radius`; `target_radius` already equals the upcoming surge radius. Plan to be outside `target_radius` before `start_tick_est`.
-- **Already WARNING at tick 0:** `start_tick` is somewhere within the next `1..10` ticks (warning began at `warn_tick <= 0`). Assume conservative early start (e.g., next 1-2 ticks) and use `target_radius` as danger radius from now on.
+- **Already WARNING at tick 0:** `start_tick` is somewhere within the next `1..10` ticks (warning began at `warn_tick <= 0`). Assume the next tick, and move the estimate forward each tick the status is still `WARNING`. Use `target_radius` as danger radius from now on.
+- **Ticks skipped between calls:** the warning began after the last observed tick, so use the earliest possible start (`last_tick + 11`). When `SURGE` is first seen, re-derive the start from the observed radius. `decide()` calls the tracker every tick.
 - **SURGE:** engine radius formula during `[start_tick, end_tick]`:
 ```
 ramp_up = min(1, (t' - start_tick) / 5)
@@ -173,7 +174,9 @@ For a candidate route `(pickups, drop points, charge stops)`:
 1. Step the trajectory and battery tick by tick with the formulas above (payload changes at LOAD/UNLOAD/DELIVER).
 2. Include **charging forecast**: ticks to reach target SOC = `ceil(deficit / 9.0)` (only ticks with pad grant and non-OUTAGE hub), plus travel to/from charging hub.
 3. Simulate until: all deliveries done, or failure (battery reserve violated, deadline/expiry missed, drone unable to reach a powered hub).
-4. Return: `feasible`, predicted deliver tick(s), battery trace, minimum reserve, charge ticks needed, required charge hub(s).
+4. Return: `feasible`, predicted deliver tick(s), battery trace, minimum battery, energy used, charge ticks, charge hub(s), expired orders.
+5. Orders are removed (with their weight) once `tick > expire_tick`, including cargo in flight.
+6. Missions launched from a hub keep a larger reserve (`10%`) than flights already under way (`max(2.0, 5%)`), because hazards can be announced mid-flight.
 
 ### Output
 - Per candidate mission/action: feasibility flag, ETA, leftover battery, crash risk, required charging schedule.
@@ -213,7 +216,8 @@ At each tick, among drones requesting `CHARGE` within `25` of the same hub, pads
 
 ### Forecast model
 - Given our planned charge requests and expected co-located requesters (from our own fleet plan), compute each drone's rank by battery ratio and expected pad grant.
-- Predict wait ticks until a pad frees up (a charging drone stops requesting when `battery == max_battery` or leaves) and total `charge_ticks = ceil(needed_energy / 9.0)`.
+- **Pads are reassigned every tick**, so a drone does not hold a pad until full: drones with similar battery ratios take turns. Simulate the queue tick by tick (arrivals, blackouts, new ranking each tick) to get first grant, grant ticks and full tick. `ceil(needed_energy / 9.0)` counts granted ticks only, not elapsed ticks.
+- A drone leaves the queue when it reaches its target battery.
 - Avoid predictable contention: stagger charge requests, split fleets across hubs, or choose shorter queues; if a drone would be `WAITING_PAD`, it's better to dock/IDLE at hub (0 drain) or do another mission.
 - Account for blackout: no pad income during OUTAGE; queue ordering on restore may favor low-battery drones.
 
@@ -242,6 +246,7 @@ At each tick, among drones requesting `CHARGE` within `25` of the same hub, pads
   - `slack_frac = clamp01((deadline_tick - deliver_tick) / max(1, deadline_tick - spawn_tick))`
   - contribution = `fresh_val * slack_frac` (summed across deliveries; score weight `60 / total_possible_weighted`).
   - For hidden (recon) orders, `spawn_tick` becomes the scan tick when revealed, so `deadline_tick - spawn_tick = rel_deadline`.
+- **Energy efficiency (up to 175 points):** a delivery adds `useful_work = (weight + 2.0) * distance(origin_hub, drop)`; compare plans by `useful_work / battery used`.
 - Deadline/expiry margins: flag a plan as risky if predicted `deliver_tick` is within a small buffer of `deadline_tick`/`expire_tick` (weather/drift/rounding).
 
 ### Output
@@ -292,12 +297,17 @@ Deterministic pure helper functions (no I/O, no external modules beyond allowed 
 
 1. `wind_at(state, t')` — §1 change-point lookup with persistence.
 2. `forecast_storms(state, horizon)` — returns per-tick storm snapshots (`x, y, vx, vy, radius` expected + danger radius) and surge phase metadata. §2/§3.
-3. `simulate_move(drone, tx, ty, env_at_tick)` — one tick exact physics; returns new pos, `actual_dist`, storm/NfZ/scan events. §4.
+3. `_simulate_move(drone, tx, ty, wind, storms, active_nfzs)` — one tick exact physics; returns new pos, `actual_dist`, storm/NfZ/scan events. §4.
 4. `forecast_drone_plan(drone, actions, state, horizon)` — unified trajectory + battery + hazard + scan + reward trace. §4/§5/§6/§8.
 5. `forecast_hub_power(state, horizon)` — per-hub ONLINE/OUTAGE timeline. §6b.
 6. `forecast_charge_schedule(requests, state)` — pad allocation/waits/energy timeline. §7.
 7. `forecast_order_value(order, mission_result, state)` — reward/SLA/early-bonus/freshness/risk. §8.
-8. `forecast_scan_opportunities(state, horizon)` — earliest scan per zone per drone + detour cost. §9.
+8. `forecast_scan_opportunities(state, horizon)` — earliest battery-safe scan per zone per drone + detour energy; default horizon covers every zone opening. §9.
+9. `forecast_hazards(state, horizon)` — combined per-tick timeline (wind, storms, danger radii, active NFZs, hub power), with `storm_at` / `segment_hits_storm`. §2/§6.
+10. `wind_corrected_target(...)` — MOVE target that cancels sideways drift. §4.
+11. `forecast_plan_value(plan, state)` — reward and efficiency totals for a `forecast_drone_plan` result. §8.
+
+Validation: `python3 -m unittest tests.test_forecasts` compares all of this with the real engine.
 
 Performance guidelines:
 - Recompute once per tick for all drones/orders; reuse storm/wind tower arrays across candidates.
