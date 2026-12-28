@@ -85,6 +85,16 @@ class SkyFleetController:
     M4_PAD_WEIGHT = 0.45
     M4_BLACKOUT_PENALTY = 0.55
 
+    # M5 advanced features (each one can be switched off for ablation runs).
+    M5_ENDGAME_TICKS = 25  # final ticks in which a delivery may finish hovering instead of at a hub
+    M5_BATCH = True
+    M5_BATCH_POOL = 4  # second orders safety-checked per load
+    M5_BATCH_GAIN = 1.3  # a pair must beat the single order's value per tick by this factor
+    M5_RECON = True
+    M5_RECON_LOOKAHEAD = 40  # start looking for a scout this many ticks before a zone opens
+    M5_RECON_CAPTURE = 0.2  # expected share of the hidden value the fleet really collects
+    M5_PAD_AWARE = False  # benchmarked: no gain
+
     def __init__(self, config: dict) -> None:
         self.hubs = {h["id"]: h for h in config.get("hubs", [])}
         self.hub_list = [dict(h) for h in config.get("hubs", [])]
@@ -94,6 +104,8 @@ class SkyFleetController:
         self.initial_hub_blackouts = [dict(b) for b in config.get("initial_hub_blackouts", [])]
         self.initial_recon_zones = [dict(z) for z in config.get("initial_recon_zones", [])]
         self._surge_tracker: dict[str, dict] = {}
+        self._route: dict[str, list[str]] = {}  # drone id -> planned drop order of a batch
+        self._pad_wait: dict[str, int] = {}  # hub id -> estimated ticks until a pad frees up
         self._seek: dict[str, str] = {}  # drone id -> order id it is flying to pick up
         self._assignment: dict | None = None
         self._assignment_version = 0
@@ -401,11 +413,20 @@ class SkyFleetController:
             for oid, did in sorted(plan.get("assigned_orders", {}).items()):
                 owner[str(oid)] = str(did)
 
+        self._pad_wait = self._pad_waits(state["drones"], hazards["hubs"]) if self.M5_PAD_AWARE else {}
+        scouts = self._recon_moves(state, plan, tick, hazards) if self.M5_RECON else {}
+        for oid in [oid for oid, did in owner.items() if did in scouts]:
+            del owner[oid]  # a scouting drone gives its order back to the fleet
+
         actions: list[dict] = []
         for drone in state["drones"]:
             if drone["crashed"]:
                 continue
             did = drone["id"]
+            if did in scouts:
+                self._seek.pop(did, None)
+                actions.append(self._guard_action(scouts[did], drone, orders, hazards["hubs"]))
+                continue
             if any(oid in orders for oid in drone["cargo"]):
                 act = self._act_loaded(drone, orders, tick, hazards)
             else:
@@ -685,7 +706,9 @@ class SkyFleetController:
             if not flight["ok"]:
                 continue
             ready = self._hub_ready_tick(h["id"], flight["tick"], hazards)
-            if need_power and ready > flight["tick"]:
+            powered = ready <= flight["tick"]
+            ready = max(ready, tick + self._pad_wait.get(h["id"], 0))
+            if need_power and not powered:
                 continue
             if best is None or (flight["nfz"], ready) < (best["nfz"], best["ready"]):
                 best = {**flight, "hub": h, "ready": ready}
@@ -719,9 +742,158 @@ class SkyFleetController:
         if back is not None:
             out["ok"] = True
             out["nfz"] += back["nfz"]
+        elif self._can_finish_hovering(end, flight["tick"] + 1, hazards, reserve):
+            out["ok"] = True
         else:
             out["battery_fail"] = True
         return out
+
+    def _hover(self, body: dict, tick: int, until: int, hazards: dict, reserve: float) -> dict | None:
+        """Body after hovering in place until tick `until`, or None if that is unsafe."""
+        cur = dict(body)
+        for ft in range(tick, until):
+            env = self._env_at(hazards, ft)
+            drain, violation = self._stationary_drain(cur["x"], cur["y"], hazards["hubs"], env["danger_storms"], env["nfzs"], "idle")
+            cur["battery"] -= drain
+            if violation or cur["battery"] < reserve:
+                return None
+        return cur
+
+    def _can_finish_hovering(self, body: dict, tick: int, hazards: dict, reserve: float) -> bool:
+        """Near the end of the run no trip home is needed if hovering to the last tick is safe."""
+        if self.max_ticks - tick > self.M5_ENDGAME_TICKS:
+            return False
+        return self._hover(body, tick, self.max_ticks, hazards, reserve) is not None
+
+    def _pad_waits(self, drones: list[dict], hubs: list[dict]) -> dict[str, int]:
+        """Rough ticks until a pad is free at each hub, from the docked drones that still need charge."""
+        waits: dict[str, int] = {}
+        for h in hubs:
+            need = sorted(
+                self._charge_ticks(d) for d in drones
+                if not d["crashed"] and d["battery"] < d["max_battery"] - 0.01 and self._dock(d, [h]) is not None
+            )
+            pads = max(1, int(h.get("charge_pads", 2)))
+            if len(need) >= pads:
+                waits[h["id"]] = need[len(need) - pads]
+        return waits
+
+    def _route_plan(self, body: dict, seq: list[dict], tick: int, hazards: dict) -> dict | None:
+        """Fly a loaded batch: every drop in order, then a powered hub, all above the launch reserve."""
+        reserve = LAUNCH_RESERVE * body["max_battery"]
+        cur = dict(body)
+        t = tick
+        value = 0.0
+        classes: dict[str, str] = {}
+        for o in seq:
+            flight = self._flight(cur, o["x"], o["y"], DELIVERY_RADIUS - ARRIVAL_MARGIN, t, hazards, reserve)
+            if not flight["ok"] or flight["nfz"] or flight["tick"] >= self.max_ticks:
+                return None
+            val = self.forecast_order_value(o, {"deliver_tick": flight["tick"], "load_tick": tick - 1}, {})
+            if val["classification"] == "missed":
+                return None
+            classes[o["id"]] = val["classification"]
+            value += self._order_core_utility(val)
+            cur = flight["body"]
+            env = self._env_at(hazards, flight["tick"])
+            drain, violation = self._stationary_drain(cur["x"], cur["y"], hazards["hubs"], env["danger_storms"], env["nfzs"], "deliver")
+            cur["battery"] -= drain
+            cur["payload_weight"] = max(0.0, cur["payload_weight"] - o["weight"])
+            if violation or cur["battery"] < reserve:
+                return None
+            t = flight["tick"] + 1
+        end_tick = t
+        if t < self.max_ticks:
+            back = self._best_hub(cur, t, hazards, reserve)
+            if back is not None and back["nfz"] == 0:
+                cur, end_tick = back["body"], back["tick"]
+            elif not self._can_finish_hovering(cur, t, hazards, reserve):
+                return None
+        recharge = max(0.0, body["battery"] - cur["battery"]) / CHARGE_RATE_PER_TICK
+        cycle = max(1.0, end_tick - tick + 1 + self.M3_CYCLE_RECHARGE_WEIGHT * recharge)
+        return {"rate": value / cycle, "classes": classes}
+
+    def _batch_partner(self, body: dict, first: dict, local: list[dict], tick: int, hazards: dict) -> list[dict] | None:
+        """Best two-drop sequence that includes `first`, or None when flying it alone is better."""
+        room = body["max_payload"] - first["weight"]
+        hub = self.hubs[first["hub_id"]]
+        single = distance(hub["x"], hub["y"], first["x"], first["y"])
+        pool = []
+        for o in local:
+            if o["id"] == first["id"] or o["weight"] > room + 1e-9:
+                continue
+            gap = distance(first["x"], first["y"], o["x"], o["y"])
+            home = distance(hub["x"], hub["y"], o["x"], o["y"])
+            detour = max(0.0, gap + home - single)
+            worth = o["base_reward"] * float(self.PRIORITY_WEIGHT.get(o["priority"], 1.0))
+            pool.append((-worth / (100.0 + detour), o["id"], o))
+        if not pool:
+            return None
+        pool.sort(key=lambda c: (c[0], c[1]))
+        alone = self._route_plan({**body, "payload_weight": first["weight"]}, [first], tick, hazards)
+        if alone is None:
+            return None
+        best = None
+        best_rate = alone["rate"] * self.M5_BATCH_GAIN
+        for _, _, o in pool[: self.M5_BATCH_POOL]:
+            loaded = {**body, "payload_weight": first["weight"] + o["weight"]}
+            for seq in ([first, o], [o, first]):
+                plan = self._route_plan(loaded, seq, tick, hazards)
+                if plan is None or plan["rate"] <= best_rate + 1e-9:
+                    continue
+                if alone["classes"][first["id"]] == "on_time" and plan["classes"][first["id"]] != "on_time":
+                    continue  # the second order must not make the first one late
+                best, best_rate = seq, plan["rate"]
+        return best
+
+    def _recon_moves(self, state: dict, plan: dict, tick: int, hazards: dict) -> dict[str, dict]:
+        """At most one empty drone per zone, only when the hidden orders beat its best M3 job."""
+        zones = [
+            z for z in self._plan_zone_list(state, tick)[0]
+            if int(z.get("active_tick", 0)) - tick <= self.M5_RECON_LOOKAHEAD and int(z.get("hidden_order_count", 0)) > 0
+        ]
+        empties = [d for d in state["drones"] if not d["crashed"] and not d["cargo"]]
+        if not zones or not empties:
+            return {}
+        seen = [o["base_reward"] * float(self.PRIORITY_WEIGHT.get(o["priority"], 1.0)) for o in state["orders"]]
+        if not seen:
+            return {}
+        mean_value = (1.0 + 250.0 / 450.0) * sum(seen) / len(seen)
+        utilities = {did: float(t.get("expected_utility") or 0.0) for did, t in plan.get("tasks", {}).items()}
+        moves: dict[str, dict] = {}
+        for z in sorted(zones, key=lambda q: (int(q.get("active_tick", 0)), str(q["id"]))):
+            zx, zy = float(z["x"]), float(z["y"])
+            opens, closes = int(z.get("active_tick", 0)), int(z.get("expire_tick", -1))
+            hidden = int(z["hidden_order_count"]) * mean_value * self.M5_RECON_CAPTURE
+            # Hidden orders are only worth what can still be delivered before the run ends.
+            hidden *= max(0.0, min(1.0, (self.max_ticks - max(tick, opens)) / 60.0))
+            best = None
+            for d in empties:
+                if d["id"] in moves:
+                    continue
+                body = self._body(d)
+                radius = max(1.0, float(d["sensor_radius"]) - 2.0)
+                docked = self._dock(d, hazards["hubs"]) is not None
+                flight = self._flight(body, zx, zy, radius, tick, hazards, self._reserve(body))
+                if not flight["ok"] or flight["nfz"]:
+                    continue
+                arrive = flight["tick"]
+                if arrive > closes or (docked and arrive < opens):
+                    continue  # too late, or still early: keep working or charging at the hub
+                end = self._hover(flight["body"], arrive, max(arrive, opens) + 1, hazards, self._reserve(body))
+                if end is None:
+                    continue
+                scan = max(arrive, opens) + 1
+                back = self._best_hub(end, scan, hazards, self._reserve(body))
+                if back is None or back["nfz"]:
+                    continue
+                cost = utilities.get(d["id"], 0.0) * (back["tick"] - tick)
+                key = (cost, scan, d["id"])
+                if hidden > cost and (best is None or key < best[0]):
+                    best = (key, d, flight["aim"])
+            if best is not None:
+                moves[best[1]["id"]] = self._move(best[1], best[2], f"recon_{z['id']}")
+        return moves
 
     def _move(self, drone: dict, aim: tuple | None, label: str) -> dict:
         if aim is None:
@@ -731,6 +903,8 @@ class SkyFleetController:
     def _act_loaded(self, drone: dict, orders: dict, tick: int, hazards: dict) -> dict:
         did = drone["id"]
         cargo = sorted((orders[oid] for oid in drone["cargo"] if oid in orders), key=lambda o: (o["deadline_tick"], o["id"]))
+        route = self._route.get(did, [])
+        cargo.sort(key=lambda o: route.index(o["id"]) if o["id"] in route else len(route))
         body = self._body(drone)
         env = self._env_at(hazards, tick)
         for o in cargo:
@@ -788,6 +962,16 @@ class SkyFleetController:
                 if mission["ok"] and mission["nfz"] == 0:
                     owner[oid] = did
                     self._seek[did] = oid
+                    self._route[did] = [oid]
+                    if self.M5_BATCH:
+                        local_free = [q for q in available if q["hub_id"] == here["id"] and owner.get(q["id"]) is None]
+                        pair = self._batch_partner({**body, "max_payload": drone["max_payload"]}, o, local_free, tick + 1, hazards)
+                        if pair is not None:
+                            ids = [q["id"] for q in pair]
+                            for qid in ids:
+                                owner[qid] = did
+                            self._route[did] = ids
+                            return {"type": "LOAD", "drone_id": did, "hub_id": here["id"], "order_ids": ids, "debug_label": f"{tag}_batch"}
                     return {
                         "type": "LOAD",
                         "drone_id": did,
@@ -893,6 +1077,8 @@ class SkyFleetController:
         """Airborne with no safe job: reach a hub, relaxing the reserve only when nothing else works."""
         body = self._body(drone)
         for reserve, need_power in ((self._reserve(body), True), (self._reserve(body), False), (0.05, False)):
+            if reserve < 1.0 and not cargo and self._can_finish_hovering(body, tick, hazards, 1.0):
+                return self._move(drone, None, "end_hover")
             hub = self._best_hub(body, tick, hazards, reserve, need_power)
             if hub is not None:
                 return self._move(drone, hub["aim"], f"divert_{hub['hub']['id']}")
@@ -905,6 +1091,14 @@ class SkyFleetController:
             flight = self._flight(body, o["x"], o["y"], DELIVERY_RADIUS - ARRIVAL_MARGIN, tick, expected, 0.8)
             if flight["ok"]:
                 return self._move(drone, flight["aim"], "last_drop")
+        # Hover until a closing NFZ or passing storm opens a clean route, while the battery still covers it.
+        for wait in range(2, 61, 3):
+            later = self._hover(body, tick, tick + wait, expected, 1.0)
+            if later is None:
+                break
+            hub = self._best_hub(later, tick + wait, expected, 1.0, False)
+            if hub is not None and hub["nfz"] == 0:
+                return self._move(drone, None, "wait_window")
         # An NFZ violation costs less than a crash.
         no_nfz = {**expected, "nfz_known": [], "by_tick": {ft: {**env, "nfzs": []} for ft, env in expected["by_tick"].items()}}
         toll = self._active_nfz_toll(hazards, tick)

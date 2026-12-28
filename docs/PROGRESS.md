@@ -93,3 +93,15 @@ Dated log of changes, benchmark scores, decisions, and open issues. See [`WORK_P
 - Q12 crash seed not yet reproduced under the new controller on seeds 1000–1029 (0 crashes); need wider seed scan (and confirm 2000–2029) to reproduce/add a regression seed before M4 can be called done.
 - Step 1 worst synthetic CPU (~8.8 s parallel / ~8.0 s single) is at the 8 s gate; continue CPU trimming if it regresses.
 - M4 drafting implementation and tests (`tests/test_m4_drafting.py` currently expected to fail) pending.
+
+---
+
+## 2026-12-28 — M4 closed, M5 added
+
+- Fixed the seed 1017 (K2) crash: stranded drones wait for a clean route instead of hovering until empty.
+- Added recon scouting, safe two-order batches and end-of-run hovering. Pad-aware hub choice is written but off (no gain).
+- Public round **589.30 → 621.28** (`679.70 / 632.93 / 649.94 / 584.88`).
+- Tuning avg **451.95 → 458.79** (+6.84, SE 4.49, 16/30 wins). Confirmation avg **462.55 → 466.45** (+3.90, SE 3.91, 21/30 wins).
+- 0 crashes / 0 NFZ / 0 invalid on all 64 maps; worst CPU 3.7 s on this Linux machine.
+- Tried and rejected: wider candidate limits (`M3_K_SINGLE` 5–6, `MAX_CANDIDATES` 8).
+- Open: the synthetic gain is within noise (2 SE gate not met); re-check CPU on the slower machine; relays not implemented.

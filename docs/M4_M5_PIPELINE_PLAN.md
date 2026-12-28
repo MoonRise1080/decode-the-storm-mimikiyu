@@ -1,6 +1,6 @@
 # M4 & M5 Plan: How They Work With M3 in the Pipeline
 
-Status: **IN PROGRESS — handoff update 2026-12-28** (see §0). Step 1 + M4 are implemented in the working tree; **CPU gate and the K2 Q12 regression remain open**; M5 is not started. · Branch `feat/m4-adaptive-fleet` · Based on `dev` at `9213978` · Engine 2.1.0
+Status: **M4 and M5 implemented (2026-12-28).** See "Completion update" below; it supersedes the open items in §0–§5. · Engine 2.1.0
 
 Related docs:
 - [`PLAN.md`](PLAN.md): overall architecture and milestones
@@ -13,7 +13,34 @@ Related docs:
 
 ---
 
-## 0. Handoff status (read this first)
+## Completion update (2026-12-28)
+
+This section overrides anything below that says "open" or "not started".
+
+| Item | Result |
+|---|---|
+| Q12 / K2 seed 1017 crash | **Fixed.** `_divert` now waits (`wait_window`) until an NFZ or storm clears, then flies to the hub while the battery still covers it. |
+| CPU gate (8 s / 500 ms) | **Passes on this Linux machine**: worst 3.7 s, worst tick 82 ms. Not re-measured on the machine that showed 10.9 s; no CPU trimming was done. |
+| Recon (Q8) | **On.** `_recon_moves`: at most one empty drone per zone, only when hidden value beats its best M3 job. |
+| Batching (Q9) | **On, max two orders.** `_batch_partner` / `_route_plan` check both drops and the trip home. `M3_MAX_BATCH` stays 1: M3 picks the first order, the safety code adds the second. |
+| Perishables (Q10) | Charge-before-load was already enforced; batch choice now counts freshness decay. No separate urgency ordering. |
+| Pads / blackouts (Q11) | Pad-aware hub choice is written but **off** (`M5_PAD_AWARE`): no gain. No extra pre-charge logic: idle docked drones already charge. |
+| End of run | New: in the last 25 ticks a delivery may finish hovering instead of returning to a hub. |
+| Relays | Not implemented (out of scope). |
+
+| Set | M4 | M5 | Paired change |
+|---|---:|---:|---|
+| Public round | 589.30 | **621.28** | every map up; largest gain pub_04 522.63 → 584.88 |
+| Tuning avg (1000–1029) | 451.95 | **458.79** | +6.84, SE 4.49, 16/30 wins, worst −41.4 |
+| Confirmation avg (2000–2029) | 462.55 | **466.45** | +3.90, SE 3.91, 21/30 wins, worst −60.4 |
+
+Safety is 0 crashes / 0 NFZ / 0 invalid on all 64 maps. **The strict tuning gate (≥ 2 SE or ≥ 20/30 wins) is not met**: the
+synthetic gain is positive on both sets but within noise. M5 is kept because of the public gain and clean safety. To go back
+to M4 behaviour, set `M5_BATCH` and `M5_RECON` to `False` and `M5_ENDGAME_TICKS` to `0`.
+
+---
+
+## 0. Earlier handoff status (historical)
 
 Last updated: 2026-12-28. All changes below are **uncommitted** in the working tree (branch `feat/m4-adaptive-fleet`):
 
@@ -133,8 +160,6 @@ Gitignored `local_tests/` snapshots/scripts (available on this machine, not comm
 
 ## 1. Summary
 
-## 1. Summary
-
 **Connect M3 to the current `decide()` first, then build M4, then M5.**
 
 M3 loses drones when its plans are flown directly. It works well when it only chooses the orders and the existing safety code in `decide()` does the flying.
@@ -238,7 +263,7 @@ The current target's value was multiplied by 1.3. All of these constants are sta
 
 **Done when:** the public round score is clearly above 517.51 with no crashes, and the generated-map average improves.
 
-## 4. Step 2: M4 fleet drafting — **IMPLEMENTED, GATES OPEN (CPU + K2 regression)**
+## 4. Step 2: M4 fleet drafting — **IMPLEMENTED**
 
 > **Status:** Implemented in `bot.py`: `select_fleet`, `_draft_specs`, `_draft_features`, `_enumerate_draft_mixes`, `_score_draft_mix`, `_allocate_home_hubs`, `_draft_fallback`; tests in `tests/test_m4_drafting.py` (4/4 pass). Current constants/behavior and results are in §0.2–§0.3. Key tuning result: a Runner-heavy fleet (e.g. 1S/7R/1H) underperformed; adding `M4_IMBALANCE_WEIGHT = 0.35 * abs(n_s - n_r)` with `M4_CLASS_WEIGHT {S:1.0, R:1.25, H:1.6}` selects balanced 5S/4R/1H-style fleets and lifted public round to **589.30** and tuning avg to **451.95** vs starter **391.10**. **Still open:** CPU ≤ 8 s gate and K2 seed-1017 regression (§0.4); confirmation seeds 2000–2029 not run. “Done when” below is met on score/safety/validity, not yet on CPU/Q12/confirmation.
 
@@ -268,7 +293,7 @@ Make "one Heavy" a mild preference in the scoring, not a hard rule.
 
 **Done when:** the new fleet beats the starter fleet on both map sets, and every draft is valid on odd configs.
 
-## 5. Step 3: M5 advanced features — **NOT STARTED**
+## 5. Step 3: M5 advanced features — **IMPLEMENTED (see Completion update)**
 
 > **Status:** None of the features below are implemented yet (batching is explicitly disabled via `M3_MAX_BATCH = 1`). The accepted Q8–Q11 design decisions and implementation order are summarized in §0.5. Add tests before each feature and use the gates in `WORK_PROCESS.md`.
 
