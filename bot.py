@@ -34,6 +34,25 @@ class SkyFleetController:
     PRIORITY_RANK = {"CRITICAL": 3, "URGENT": 2, "STANDARD": 1}
     PRIORITY_WEIGHT = {"CRITICAL": 4.0, "URGENT": 2.0, "STANDARD": 1.0}
 
+    # M3 assignment / decision-utility weights (internal heuristic, not official scoring)
+    M3_CORE_WEIGHT = 1.0
+    M3_USEFUL_WORK_WEIGHT = 0.0005
+    M3_BATTERY_WEIGHT = 0.25
+    M3_TIME_WEIGHT = 0.05
+    M3_COVERAGE_BONUS = 5.0
+    M3_GRACE_PENALTY = 1.0
+    M3_STORM_TICK_PENALTY = 0.5
+    M3_TIGHT_RESERVE_BUFFER = 5.0
+    M3_TIGHT_RESERVE_PENALTY = 3.0
+    M3_RESERVE_FRACTION = 0.04
+    M3_RESERVE_MIN = 1.5
+    M3_K_SINGLE = 3
+    M3_K_BATCH = 1
+    M3_MAX_BATCH = 2
+    M3_BATCH_POOL = 3
+    M3_PLAN_HORIZON = 80
+    M3_CHARGE_THRESHOLD_FRACTION = 0.35
+
     def __init__(self, config: dict) -> None:
         self.hubs = {h["id"]: h for h in config["hubs"]}
         self.hub_list = [dict(h) for h in config["hubs"]]
@@ -43,6 +62,11 @@ class SkyFleetController:
         self.initial_hub_blackouts = [dict(b) for b in config.get("initial_hub_blackouts", [])]
         self.initial_recon_zones = [dict(z) for z in config.get("initial_recon_zones", [])]
         self._surge_tracker: dict[str, dict] = {}
+        self._assignment: dict | None = None
+        self._assignment_version = 0
+        self._assignment_tick: int | None = None
+        self._max_visible_orders = 0
+        self._seen_order_ids: set[str] = set()
 
     def select_fleet(self, config: dict) -> list[dict] | None:
         """Draft a balanced mix of SCOUT, RUNNER, and HEAVY within budget."""
@@ -895,7 +919,7 @@ class SkyFleetController:
             scans = self._sweep_zones_at(zones, scanned, tick, cur["x"], cur["y"], cur["x"], cur["y"], cur["sensor_radius"])
         return nfz_v, scans
 
-    def forecast_drone_plan(self, drone: dict, actions: list, state: dict, horizon: int | None = None, storms_forecast: dict | None = None) -> dict:
+    def forecast_drone_plan(self, drone: dict, actions: list, state: dict, horizon: int | None = None, storms_forecast: dict | None = None, power_forecast: dict | None = None, record_steps: bool = True, track_scans: bool = True, order_subset: list | None = None, nfz_by_tick: dict | None = None) -> dict:
         """Simulate a candidate action sequence for one drone tick by tick."""
         t = int(state.get("tick", 0))
         max_ticks = int(state.get("max_ticks", self.max_ticks))
@@ -907,7 +931,9 @@ class SkyFleetController:
         storms_fc = storms_forecast
         if storms_fc is None:
             storms_fc = self.forecast_storms(state, max(1, n))
-        power_fc = self.forecast_hub_power(state, max(1, n))
+        power_fc = power_forecast
+        if power_fc is None:
+            power_fc = self.forecast_hub_power(state, max(1, n))
         hubs = state.get("hubs") or self.hub_list
         spec = DRONE_SPECS.get(drone.get("drone_class", "SCOUT"), DRONE_SPECS["SCOUT"])
         cur = {
@@ -926,20 +952,47 @@ class SkyFleetController:
             "status": str(drone.get("status", "IDLE")),
         }
         plan_orders: dict[str, dict] = {}
+        subset_set = None
+        if order_subset is not None:
+            subset_set = {str(x) for x in order_subset}
         for o in state.get("orders", []):
-            plan_orders[str(o.get("id"))] = dict(o)
-        zones, scanned = self._plan_zone_list(state, t)
+            oid_key = str(o.get("id"))
+            if subset_set is None or oid_key in subset_set:
+                plan_orders[oid_key] = dict(o)
+        if track_scans:
+            zones, scanned = self._plan_zone_list(state, t)
+        else:
+            zones, scanned = [], set()
         steps: list[dict] = []
+        steps_done = 0
+        min_battery_seen = float(cur.get("battery", 0.0))
         delivered_ticks: dict[str, int] = {}
         load_ticks: dict[str, int] = {}
         delivered_orders: list[str] = []
         scanned_all: list[dict] = []
         invalid = 0
         nfz_violations = 0
+        expired_orders: list[str] = []
+        storm_exposure_ticks = 0
         for i in range(n):
             if cur["crashed"]:
                 break
             tick = t + i
+            # Mirror engine order expiry: orders past expire_tick are removed before actions.
+            expired_here: list[str] = []
+            for oid_key in sorted(plan_orders.keys()):
+                po = plan_orders[oid_key]
+                if po.get("status") in ("AVAILABLE", "LOADED"):
+                    et = po.get("expire_tick")
+                    if et is not None and int(et) < tick:
+                        po["status"] = "EXPIRED"
+                        po["assigned_drone"] = None
+                        if oid_key in cur["cargo"]:
+                            cur["cargo"].remove(oid_key)
+                            pw = float(po.get("weight", 0.0))
+                            cur["payload_weight"] = max(0.0, cur["payload_weight"] - pw)
+                        expired_here.append(oid_key)
+                        expired_orders.append(oid_key)
             storms = storms_fc.get("storms_by_tick", {}).get(tick)
             if storms is None:
                 storms = storms_fc.get("storms_by_tick", {}).get(t) or state.get("storms", [])
@@ -949,9 +1002,13 @@ class SkyFleetController:
                 wx = float(sw.get("vx", wx))
                 wy = float(sw.get("vy", wy))
             wind = {"vx": wx, "vy": wy}
-            active_nfzs = self._active_nfzs_at(state, tick)
+            if nfz_by_tick is not None:
+                active_nfzs = nfz_by_tick.get(tick, [])
+            else:
+                active_nfzs = self._active_nfzs_at(state, tick)
             act = actions[i] if i < len(actions) and isinstance(actions[i], dict) else {"type": "IDLE"}
             atype = str(act.get("type", "IDLE")).upper()
+            storm_tick_hit = in_storm(cur["x"], cur["y"], storms)
             step_info = {
                 "tick": tick,
                 "action": atype,
@@ -959,8 +1016,10 @@ class SkyFleetController:
                 "delivered": [],
                 "loaded": [],
                 "unloaded": [],
+                "expired": expired_here,
                 "charge_gain": 0.0,
                 "nfz_violation": False,
+                "storm_hit": False,
                 "invalid": 0,
             }
             if atype not in ("MOVE", "LOAD", "UNLOAD", "DELIVER", "CHARGE", "IDLE"):
@@ -999,6 +1058,8 @@ class SkyFleetController:
                     sim = self._simulate_move(cur, tfx, tfy, wind, storms, active_nfzs)
                     cur["x"] = sim["new_x"]
                     cur["y"] = sim["new_y"]
+                    if sim["storm_hit"] or sim["storm_start"]:
+                        storm_tick_hit = True
                     if sim["nfz_hit_id"] is not None:
                         nfz_violations += 1
                         step_info["nfz_violation"] = True
@@ -1164,7 +1225,16 @@ class SkyFleetController:
                                 cur["status"] = "CRASHED"
                                 cur["cargo"] = []
                                 cur["payload_weight"] = 0.0
-                            steps.append(self._snapshot_step(cur, step_info))
+                            if storm_tick_hit or in_storm(cur["x"], cur["y"], storms):
+                                storm_tick_hit = True
+                            if storm_tick_hit:
+                                storm_exposure_ticks += 1
+                                step_info["storm_hit"] = True
+                            if record_steps:
+                                steps.append(self._snapshot_step(cur, step_info))
+                            steps_done += 1
+                            if cur["battery"] < min_battery_seen:
+                                min_battery_seen = cur["battery"]
                             continue
                     # valid delivery
                     cur["cargo"].remove(oid_s)
@@ -1227,13 +1297,23 @@ class SkyFleetController:
                 for zid in scans:
                     scanned_all.append({"zone_id": zid, "tick": tick})
 
-            steps.append(self._snapshot_step(cur, step_info))
-        final_tick = t + len(steps) - 1 if steps else t
+            if in_storm(cur["x"], cur["y"], storms):
+                storm_tick_hit = True
+            if storm_tick_hit:
+                storm_exposure_ticks += 1
+                step_info["storm_hit"] = True
+            if record_steps:
+                steps.append(self._snapshot_step(cur, step_info))
+            steps_done += 1
+            if cur["battery"] < min_battery_seen:
+                min_battery_seen = cur["battery"]
+        final_tick = t + steps_done - 1 if steps_done else t
         return {
             "drone_id": cur["id"],
             "start_tick": t,
             "end_tick": final_tick,
             "ticks": steps,
+            "min_battery": float(min_battery_seen),
             "final": {
                 "tick": final_tick,
                 "x": cur["x"],
@@ -1247,9 +1327,11 @@ class SkyFleetController:
             "load_ticks": load_ticks,
             "delivered_ticks": delivered_ticks,
             "delivered_orders": delivered_orders,
+            "expired_orders": expired_orders,
             "scanned_zones": scanned_all,
             "invalid_actions": invalid,
             "nfz_violations": nfz_violations,
+            "storm_exposure_ticks": storm_exposure_ticks,
             "crashed": cur["crashed"],
         }
 
@@ -1263,3 +1345,900 @@ class SkyFleetController:
         out["status"] = cur["status"]
         out["crashed"] = cur["crashed"]
         return out
+
+    # ------------------------------------------------------------------
+    # M3: Assignment & scoring (decision utility heuristic; every tick)
+    # ------------------------------------------------------------------
+
+    def _reserve_margin(self, drone: dict) -> float:
+        return max(self.M3_RESERVE_MIN, self.M3_RESERVE_FRACTION * float(drone.get("max_battery", 0.0)))
+
+    def _order_core_utility(self, val: dict) -> float:
+        return (
+            self.M3_CORE_WEIGHT * float(val.get("reward_credit", 0.0))
+            + (250.0 / 450.0) * float(val.get("sla_credit", 0.0))
+            + (60.0 / 450.0) * float(val.get("early_bonus_value", 0.0))
+        )
+
+    def _task_utility(self, task_eval: dict, order_evals: dict, state: dict) -> float:
+        order_ids = [str(o) for o in task_eval.get("order_ids", [])]
+        core = 0.0
+        for oid in order_ids:
+            val = order_evals.get(oid)
+            if val is not None:
+                core += self._order_core_utility(val)
+        battery_used = float(task_eval.get("battery_used", 0.0))
+        mission_ticks = float(task_eval.get("mission_ticks", 0.0))
+        useful_work = float(task_eval.get("useful_work", 0.0))
+        num_orders = len(order_ids)
+        storm_ticks = float(task_eval.get("storm_exposure_ticks", 0.0))
+        grace_count = float(task_eval.get("grace_count", 0))
+        risk_penalty = self.M3_GRACE_PENALTY * grace_count + self.M3_STORM_TICK_PENALTY * storm_ticks
+        min_battery = task_eval.get("min_battery")
+        reserve_margin = task_eval.get("reserve_margin")
+        if min_battery is not None and reserve_margin is not None:
+            slack = float(min_battery) - float(reserve_margin)
+            if slack < self.M3_TIGHT_RESERVE_BUFFER:
+                tight = max(0.0, self.M3_TIGHT_RESERVE_BUFFER - max(0.0, slack))
+                risk_penalty += self.M3_TIGHT_RESERVE_PENALTY * (tight / self.M3_TIGHT_RESERVE_BUFFER)
+        coverage_bonus = self.M3_COVERAGE_BONUS * num_orders if task_eval.get("under_coverage", True) else 0.0
+        utility = (
+            self.M3_CORE_WEIGHT * core
+            - self.M3_BATTERY_WEIGHT * battery_used
+            - self.M3_TIME_WEIGHT * mission_ticks
+            + self.M3_USEFUL_WORK_WEIGHT * useful_work
+            + coverage_bonus
+            - risk_penalty
+        )
+        return utility
+
+    def _build_plan_env(self, state: dict) -> dict:
+        t = int(state.get("tick", 0))
+        max_ticks = int(state.get("max_ticks", self.max_ticks))
+        horizon = max(0, min(self.M3_PLAN_HORIZON, max_ticks - 1 - t))
+        storms_fc = self.forecast_storms(state, horizon)
+        power_fc = self.forecast_hub_power(state, horizon)
+        hubs = sorted([dict(h) for h in (state.get("hubs") or self.hub_list)], key=lambda h: str(h.get("id")))
+        hub_map = {str(h["id"]): h for h in hubs}
+        orders = state.get("orders", [])
+        orders_by_id = {str(o.get("id")): o for o in orders}
+        visible_available = sorted(
+            [o for o in orders if o.get("status") == "AVAILABLE"],
+            key=lambda o: str(o.get("id")),
+        )
+        drones_list = state.get("drones", [])
+        active_drones = sorted(
+            [d for d in drones_list if not d.get("crashed", False)],
+            key=lambda d: str(d.get("id")),
+        )
+        drone_by_id = {str(d.get("id")): d for d in drones_list}
+        reserve_by_drone = {str(d.get("id")): self._reserve_margin(d) for d in active_drones}
+        zones, scanned_zones = self._plan_zone_list(state, t)
+        hidden_unrevealed = 0
+        for z in zones:
+            hidden_unrevealed += int(z.get("hidden_order_count", 0))
+        current_ids = set(orders_by_id.keys())
+        self._seen_order_ids.update(current_ids)
+        finished_est = max(0, len(self._seen_order_ids) - len(current_ids))
+        total_est = len(orders_by_id) + hidden_unrevealed
+        coverage_target = 0.30 * max(1, total_est)
+        under_coverage = finished_est < coverage_target
+        active_nfzs_by_tick = {}
+        for ft in range(t, t + horizon + 1):
+            active_nfzs_by_tick[ft] = self._active_nfzs_at(state, ft)
+        return {
+            "tick": t,
+            "max_ticks": max_ticks,
+            "horizon": horizon,
+            "storms_forecast": storms_fc,
+            "hub_power_forecast": power_fc,
+            "active_nfzs_by_tick": active_nfzs_by_tick,
+            "hubs": hubs,
+            "hub_map": hub_map,
+            "orders_by_id": orders_by_id,
+            "order_weights": {oid: float(o.get("weight", 0.0)) for oid, o in orders_by_id.items()},
+            "visible_available": visible_available,
+            "drones": list(drones_list),
+            "active_drones": active_drones,
+            "drone_by_id": drone_by_id,
+            "reserve_by_drone": reserve_by_drone,
+            "under_coverage": under_coverage,
+            "coverage_target": coverage_target,
+            "finished_est": finished_est,
+            "total_orders_est": total_est,
+            "plan_version": self._assignment_version,
+        }
+
+    def _reject_eval(self, order_ids: list, reasons: list, state: dict) -> dict:
+        t = int(state.get("tick", 0))
+        return {
+            "feasible": False,
+            "reject_reasons": list(reasons),
+            "order_ids": [str(x) for x in order_ids],
+            "order_values": {},
+            "deliver_ticks": {},
+            "load_ticks": {},
+            "utility": 0.0,
+            "battery_used": 0.0,
+            "min_battery": 0.0,
+            "finish_tick": t,
+            "mission_ticks": 0,
+            "useful_work": 0.0,
+            "storm_exposure_ticks": 0,
+            "grace_count": 0,
+            "actions": [],
+            "risk_flags": [],
+        }
+
+    def _build_mission_actions(self, drone: dict, hub: dict | None, order_seq: list[dict], state: dict, env: dict) -> list[dict] | None:
+        t = int(state.get("tick", 0))
+        max_ticks = int(state.get("max_ticks", self.max_ticks))
+        end_t = int(env["storms_forecast"].get("end_tick", t))
+        max_actions = min(self.M3_PLAN_HORIZON + 1, max_ticks - t, end_t - t + 1)
+        if max_actions <= 0:
+            return None
+        actions: list[dict] = []
+        x = float(drone.get("x", 0.0))
+        y = float(drone.get("y", 0.0))
+        dclass = str(drone.get("drone_class", "SCOUT"))
+        spec = DRONE_SPECS.get(dclass, DRONE_SPECS["SCOUT"])
+        max_speed = float(drone.get("max_speed", spec["max_speed"]))
+        payload_w = float(drone.get("payload_weight", 0.0))
+
+        def append_move(tx: float, ty: float) -> None:
+            nonlocal x, y
+            cur_tick = t + len(actions)
+            storms = env["storms_forecast"].get("storms_by_tick", {}).get(cur_tick)
+            if storms is None:
+                storms = state.get("storms", [])
+            wdict = env["storms_forecast"].get("wind_by_tick", {}).get(cur_tick)
+            if wdict is None:
+                wx, wy = self.wind_at(state, cur_tick)
+                wdict = {"vx": wx, "vy": wy}
+            if cur_tick == t:
+                sw = state.get("wind") or wdict
+                wdict = {
+                    "vx": float(sw.get("vx", wdict.get("vx", 0.0))),
+                    "vy": float(sw.get("vy", wdict.get("vy", 0.0))),
+                }
+            active_nfzs = env.get("active_nfzs_by_tick", {}).get(cur_tick)
+            if active_nfzs is None:
+                active_nfzs = self._active_nfzs_at(state, cur_tick)
+            storm_start = False
+            for s in storms:
+                if math.hypot(x - float(s["x"]), y - float(s["y"])) <= float(s["radius"]):
+                    storm_start = True
+                    break
+            nfz_start = False
+            for z in active_nfzs:
+                if z.get("status", "ACTIVE") != "ACTIVE":
+                    continue
+                if math.hypot(x - float(z["x"]), y - float(z["y"])) <= float(z["radius"]):
+                    nfz_start = True
+                    break
+            eff_speed = max_speed
+            if storm_start:
+                eff_speed *= STORM_SPEED_MULT
+            if nfz_start:
+                eff_speed *= NFZ_SPEED_MULT
+            dx = tx - x
+            dy = ty - y
+            dist = math.hypot(dx, dy)
+            if dist > 1e-6:
+                step = min(dist, eff_speed)
+                ux = dx / dist
+                uy = dy / dist
+                nx = x + ux * step + WIND_DRIFT_FACTOR * float(wdict.get("vx", 0.0))
+                ny = y + uy * step + WIND_DRIFT_FACTOR * float(wdict.get("vy", 0.0))
+            else:
+                nx = x + WIND_DRIFT_FACTOR * float(wdict.get("vx", 0.0))
+                ny = y + WIND_DRIFT_FACTOR * float(wdict.get("vy", 0.0))
+            x = max(0.0, min(self.map_size, nx))
+            y = max(0.0, min(self.map_size, ny))
+            actions.append({"type": "MOVE", "x": float(tx), "y": float(ty)})
+
+        if hub is not None:
+            hx = float(hub["x"])
+            hy = float(hub["y"])
+            guard = 0
+            while distance(x, y, hx, hy) > HUB_DOCK_RADIUS:
+                if len(actions) >= max_actions or guard > max_actions + 2:
+                    return None
+                append_move(hx, hy)
+                guard += 1
+            if len(actions) >= max_actions:
+                return None
+            actions.append(
+                {
+                    "type": "LOAD",
+                    "hub_id": str(hub["id"]),
+                    "order_ids": [str(o.get("id")) for o in order_seq],
+                }
+            )
+        for o in order_seq:
+            ox = float(o.get("x", 0.0))
+            oy = float(o.get("y", 0.0))
+            guard = 0
+            while distance(x, y, ox, oy) > DELIVERY_RADIUS:
+                if len(actions) >= max_actions or guard > max_actions + 2:
+                    return None
+                append_move(ox, oy)
+                guard += 1
+            if len(actions) >= max_actions:
+                return None
+            actions.append({"type": "DELIVER", "order_id": str(o.get("id"))})
+        return actions
+
+    def _evaluate_actions_task(self, drone: dict, order_list: list[dict], hub: dict | None, actions: list[dict], state: dict, env: dict) -> dict:
+        t = int(state.get("tick", 0))
+        max_ticks = int(state.get("max_ticks", self.max_ticks))
+        order_ids = [str(o.get("id")) for o in order_list]
+        reasons: list[str] = []
+        if not actions:
+            reasons.append("no_actions")
+        if t + len(actions) - 1 > max_ticks - 1:
+            reasons.append("exceeds_scenario")
+        if reasons:
+            return self._reject_eval(order_ids, reasons, state)
+
+        plan = self.forecast_drone_plan(
+            drone,
+            actions,
+            state,
+            len(actions),
+            storms_forecast=env["storms_forecast"],
+            power_forecast=env["hub_power_forecast"],
+            record_steps=False,
+            track_scans=False,
+            order_subset=order_ids,
+            nfz_by_tick=env.get("active_nfzs_by_tick"),
+        )
+        if plan.get("invalid_actions", 0) > 0:
+            reasons.append("invalid_actions")
+        if plan.get("nfz_violations", 0) > 0:
+            reasons.append("nfz_violation")
+        if plan.get("crashed"):
+            reasons.append("crashed")
+
+        deliver_ticks: dict[str, int] = {}
+        load_ticks_out: dict[str, int] = {}
+        order_values: dict[str, dict] = {}
+        grace_count = 0
+        for o in order_list:
+            oid = str(o.get("id"))
+            if oid not in plan.get("delivered_ticks", {}):
+                reasons.append("not_delivered:" + oid)
+                continue
+            dt = int(plan["delivered_ticks"][oid])
+            expire_t = int(o.get("expire_tick", max_ticks - 1))
+            if dt > expire_t:
+                reasons.append("expired_delivery:" + oid)
+            if dt > max_ticks - 1:
+                reasons.append("after_scenario:" + oid)
+            deliver_ticks[oid] = dt
+            lt_raw = plan.get("load_ticks", {}).get(oid)
+            if lt_raw is None:
+                lt_raw = o.get("first_loaded_tick")
+            if lt_raw is None:
+                lt_raw = t
+            lt = int(lt_raw)
+            load_ticks_out[oid] = lt
+            val = self.forecast_order_value(o, {"deliver_tick": dt, "load_tick": lt}, state)
+            order_values[oid] = val
+            if val.get("classification") == "missed" or val.get("classification") == "unknown":
+                reasons.append("missed:" + oid)
+            if float(val.get("reward_credit", 0.0)) <= 0.0:
+                reasons.append("zero_reward:" + oid)
+            if val.get("classification") == "grace":
+                grace_count += 1
+
+        min_battery = float(plan.get("min_battery", drone.get("battery", 0.0)))
+        reserve_margin = self._reserve_margin(drone)
+        if min_battery + 1e-9 < reserve_margin:
+            reasons.append("battery_reserve")
+
+        useful_work = 0.0
+        for o in order_list:
+            origin_id = str(o.get("origin_hub_id") or o.get("hub_id"))
+            origin_hub = env["hub_map"].get(origin_id)
+            if origin_hub is not None:
+                useful_work += (float(o.get("weight", 0.0)) + 2.0) * distance(
+                    float(origin_hub["x"]), float(origin_hub["y"]), float(o.get("x", 0.0)), float(o.get("y", 0.0))
+                )
+        finish_tick = max(deliver_ticks.values()) if deliver_ticks else t
+        mission_ticks = finish_tick - t + 1
+        battery_used = max(0.0, float(drone.get("battery", 0.0)) - float(plan.get("final", {}).get("battery", 0.0)))
+        storm_ticks = int(plan.get("storm_exposure_ticks", 0))
+        task_eval = {
+            "order_ids": order_ids,
+            "battery_used": battery_used,
+            "mission_ticks": mission_ticks,
+            "useful_work": useful_work,
+            "under_coverage": bool(env.get("under_coverage", True)),
+            "storm_exposure_ticks": storm_ticks,
+            "grace_count": grace_count,
+            "min_battery": min_battery,
+            "reserve_margin": reserve_margin,
+        }
+        utility = self._task_utility(task_eval, order_values, state)
+        if utility <= 0.0:
+            reasons.append("nonpositive_utility")
+        risk_flags: list[str] = []
+        if grace_count > 0:
+            risk_flags.append("grace")
+        if storm_ticks > 0:
+            risk_flags.append("storm_exposure")
+        if min_battery < reserve_margin + self.M3_TIGHT_RESERVE_BUFFER:
+            risk_flags.append("tight_reserve")
+        return {
+            "feasible": len(reasons) == 0,
+            "reject_reasons": reasons,
+            "order_ids": order_ids,
+            "order_values": order_values,
+            "deliver_ticks": deliver_ticks,
+            "load_ticks": load_ticks_out,
+            "utility": utility,
+            "battery_used": battery_used,
+            "min_battery": min_battery,
+            "reserve_margin": reserve_margin,
+            "finish_tick": finish_tick,
+            "mission_ticks": mission_ticks,
+            "useful_work": useful_work,
+            "storm_exposure_ticks": storm_ticks,
+            "grace_count": grace_count,
+            "actions": list(actions),
+            "risk_flags": risk_flags,
+            "under_coverage": bool(env.get("under_coverage", True)),
+        }
+
+    def _evaluate_order_task(self, drone: dict, order: dict, state: dict, env: dict) -> dict:
+        oid = str(order.get("id"))
+        reasons: list[str] = []
+        if order.get("status") != "AVAILABLE":
+            reasons.append("not_available")
+        hub = env["hub_map"].get(str(order.get("hub_id")))
+        if hub is None:
+            reasons.append("bad_hub")
+        if float(order.get("weight", 0.0)) > float(drone.get("max_payload", 0.0)) + 1e-6:
+            reasons.append("overweight")
+        if float(drone.get("payload_weight", 0.0)) + float(order.get("weight", 0.0)) > float(drone.get("max_payload", 0.0)) + 1e-6:
+            reasons.append("payload_full")
+        if reasons:
+            return self._reject_eval([oid], reasons, state)
+        actions = self._build_mission_actions(drone, hub, [order], state, env)
+        if actions is None:
+            return self._reject_eval([oid], ["unreachable_or_timeout"], state)
+        return self._evaluate_actions_task(drone, [order], hub, actions, state, env)
+
+    def _evaluate_batch_task(self, drone: dict, orders: list[dict], state: dict, env: dict) -> dict:
+        order_ids = [str(o.get("id")) for o in orders]
+        if len(orders) == 0:
+            return self._reject_eval([], ["empty_batch"], state)
+        if len(orders) > self.M3_MAX_BATCH:
+            return self._reject_eval(order_ids, ["batch_too_large"], state)
+        hub_id = str(orders[0].get("hub_id"))
+        if any(str(o.get("hub_id")) != hub_id for o in orders):
+            return self._reject_eval(order_ids, ["mixed_hubs"], state)
+        hub = env["hub_map"].get(hub_id)
+        if hub is None:
+            return self._reject_eval(order_ids, ["bad_hub"], state)
+        max_payload = float(drone.get("max_payload", 0.0))
+        current_payload = float(drone.get("payload_weight", 0.0))
+        total_w = sum(float(o.get("weight", 0.0)) for o in orders)
+        reasons_pre: list[str] = []
+        if total_w + current_payload > max_payload + 1e-6:
+            reasons_pre.append("overweight")
+        for o in orders:
+            if o.get("status") != "AVAILABLE":
+                reasons_pre.append("not_available:" + str(o.get("id")))
+                break
+        if reasons_pre:
+            return self._reject_eval(order_ids, reasons_pre, state)
+        seqs = [list(orders)]
+        if len(orders) == 2:
+            seqs.append([orders[1], orders[0]])
+        best = None
+        for seq in seqs:
+            actions = self._build_mission_actions(drone, hub, seq, state, env)
+            if actions is None:
+                ev = self._reject_eval([str(o.get("id")) for o in seq], ["unreachable_or_timeout"], state)
+            else:
+                ev = self._evaluate_actions_task(drone, seq, hub, actions, state, env)
+            if ev.get("feasible"):
+                if best is None or not best.get("feasible"):
+                    best = ev
+                else:
+                    ev_key = (-float(ev.get("utility", 0.0)), tuple(ev.get("order_ids", [])))
+                    best_key = (-float(best.get("utility", 0.0)), tuple(best.get("order_ids", [])))
+                    if ev_key < best_key:
+                        best = ev
+            elif best is None:
+                best = ev
+        return best if best is not None else self._reject_eval(order_ids, ["no_sequence"], state)
+
+    def _evaluate_cargo_task(self, drone: dict, state: dict, env: dict) -> dict:
+        cargo_ids = [str(x) for x in drone.get("cargo", [])]
+        orders: list[dict] = []
+        for oid in sorted(cargo_ids):
+            o = env["orders_by_id"].get(oid)
+            if o is not None and o.get("status") == "LOADED":
+                orders.append(o)
+        if not orders:
+            return self._reject_eval([], ["no_cargo"], state)
+        orders_sorted = sorted(
+            orders,
+            key=lambda o: (
+                int(o.get("deadline_tick", 10**9)),
+                -int(self.PRIORITY_RANK.get(str(o.get("priority", "STANDARD")), 1)),
+                str(o.get("id")),
+            ),
+        )
+        seqs = [orders_sorted]
+        if len(orders_sorted) == 2:
+            seqs.append([orders_sorted[1], orders_sorted[0]])
+        best = None
+        for seq in seqs:
+            actions = self._build_mission_actions(drone, None, seq, state, env)
+            if actions is None:
+                ev = self._reject_eval([str(o.get("id")) for o in seq], ["unreachable_or_timeout"], state)
+            else:
+                ev = self._evaluate_actions_task(drone, seq, None, actions, state, env)
+            if ev.get("feasible"):
+                if best is None or not best.get("feasible"):
+                    best = ev
+                else:
+                    ev_key = (-float(ev.get("utility", 0.0)), tuple(ev.get("order_ids", [])))
+                    best_key = (-float(best.get("utility", 0.0)), tuple(best.get("order_ids", [])))
+                    if ev_key < best_key:
+                        best = ev
+            elif best is None:
+                best = ev
+        return best if best is not None else self._reject_eval([str(o.get("id")) for o in orders], ["no_sequence"], state)
+
+    def _make_task_dict(self, drone_id: str, mode: str, hub: dict | None, eval_result: dict, state: dict, env: dict) -> dict:
+        t = int(state.get("tick", 0))
+        order_ids = [str(x) for x in eval_result.get("order_ids", [])] if eval_result else []
+        steps: list[dict] = []
+        if mode == "pickup_deliver" and hub is not None:
+            steps.append(
+                {
+                    "action": "goto_hub",
+                    "hub_id": str(hub["id"]),
+                    "x": float(hub["x"]),
+                    "y": float(hub["y"]),
+                    "radius": HUB_DOCK_RADIUS,
+                }
+            )
+            steps.append({"action": "load", "hub_id": str(hub["id"]), "order_ids": list(order_ids)})
+        if mode in ("pickup_deliver", "deliver_cargo"):
+            for oid in order_ids:
+                o = env["orders_by_id"].get(oid)
+                if o is not None:
+                    steps.append(
+                        {
+                            "action": "goto_order",
+                            "order_id": oid,
+                            "x": float(o.get("x", 0.0)),
+                            "y": float(o.get("y", 0.0)),
+                            "radius": DELIVERY_RADIUS,
+                        }
+                    )
+                steps.append({"action": "deliver", "order_id": oid})
+        deliver_ticks = {}
+        load_ticks = {}
+        if eval_result:
+            for oid, v in sorted(eval_result.get("deliver_ticks", {}).items()):
+                deliver_ticks[str(oid)] = int(v)
+            for oid, v in sorted(eval_result.get("load_ticks", {}).items()):
+                load_ticks[str(oid)] = int(v)
+        return {
+            "drone_id": str(drone_id),
+            "mode": mode,
+            "order_ids": order_ids,
+            "steps": steps,
+            "expected_utility": float(eval_result.get("utility", 0.0)) if eval_result else 0.0,
+            "predicted_deliver_ticks": deliver_ticks,
+            "predicted_load_ticks": load_ticks,
+            "predicted_battery_drain": float(eval_result.get("battery_used", 0.0)) if eval_result else 0.0,
+            "predicted_min_reserve": float(eval_result.get("min_battery", 0.0)) if eval_result else 0.0,
+            "predicted_finish_tick": int(eval_result.get("finish_tick", t)) if eval_result else None,
+            "created_tick": t,
+            "plan_version": int(env.get("plan_version", self._assignment_version)),
+            "risk_flags": list(eval_result.get("risk_flags", [])) if eval_result else [],
+        }
+
+    def _fallback_task(self, drone: dict, state: dict, env: dict) -> dict:
+        did = str(drone.get("id"))
+        t = int(state.get("tick", 0))
+        battery = float(drone.get("battery", 0.0))
+        max_b = float(drone.get("max_battery", 0.0))
+        low = max_b > 0.0 and (battery / max_b) < self.M3_CHARGE_THRESHOLD_FRACTION
+        risk_flags: list[str] = ["low_battery"] if low else []
+        if low:
+            x = float(drone.get("x", 0.0))
+            y = float(drone.get("y", 0.0))
+            power_row = env["hub_power_forecast"].get("status_by_tick", {}).get(t, {})
+            choices: list[tuple[float, str, dict]] = []
+            for h in env["hubs"]:
+                hid = str(h["id"])
+                status = power_row.get(hid, str(h.get("power_status", "ONLINE")))
+                if status == "OUTAGE":
+                    continue
+                choices.append((distance(x, y, float(h["x"]), float(h["y"])), hid, h))
+            if choices:
+                choices.sort(key=lambda item: (item[0], item[1]))
+                _, hid, h = choices[0]
+                steps = [
+                    {
+                        "action": "goto_hub",
+                        "hub_id": hid,
+                        "x": float(h["x"]),
+                        "y": float(h["y"]),
+                        "radius": HUB_DOCK_RADIUS,
+                    },
+                    {"action": "charge", "hub_id": hid},
+                ]
+                return {
+                    "drone_id": did,
+                    "mode": "charge",
+                    "order_ids": [],
+                    "steps": steps,
+                    "expected_utility": 0.0,
+                    "predicted_deliver_ticks": {},
+                    "predicted_load_ticks": {},
+                    "predicted_battery_drain": 0.0,
+                    "predicted_min_reserve": battery,
+                    "predicted_finish_tick": None,
+                    "created_tick": t,
+                    "plan_version": int(env.get("plan_version", self._assignment_version)),
+                    "risk_flags": risk_flags,
+                }
+        return {
+            "drone_id": did,
+            "mode": "idle",
+            "order_ids": [],
+            "steps": [],
+            "expected_utility": 0.0,
+            "predicted_deliver_ticks": {},
+            "predicted_load_ticks": {},
+            "predicted_battery_drain": 0.0,
+            "predicted_min_reserve": battery,
+            "predicted_finish_tick": None,
+            "created_tick": t,
+            "plan_version": int(env.get("plan_version", self._assignment_version)),
+            "risk_flags": risk_flags,
+        }
+
+    def _generate_candidates(self, drone: dict, state: dict, env: dict, excluded_order_ids: set) -> tuple[list[dict], dict]:
+        did = str(drone.get("id"))
+        t = int(env.get("tick", 0))
+        spec = DRONE_SPECS.get(str(drone.get("drone_class", "SCOUT")), DRONE_SPECS["SCOUT"])
+        max_speed = max(1.0, float(drone.get("max_speed", spec["max_speed"])))
+        max_payload = float(drone.get("max_payload", spec["max_payload"]))
+        current_payload = float(drone.get("payload_weight", 0.0))
+        remaining_capacity = max_payload - current_payload
+        stats = {"generated": 0, "evaluated": 0, "feasible": 0}
+        if remaining_capacity <= 1e-9:
+            return [], stats
+        dx = float(drone.get("x", 0.0))
+        dy = float(drone.get("y", 0.0))
+        prefiltered: list[tuple] = []
+        for o in env["visible_available"]:
+            oid = str(o.get("id"))
+            if oid in excluded_order_ids:
+                continue
+            w = float(o.get("weight", 0.0))
+            if w > remaining_capacity + 1e-6:
+                continue
+            hub = env["hub_map"].get(str(o.get("hub_id")))
+            if hub is None:
+                continue
+            hx = float(hub.get("x", 0.0))
+            hy = float(hub.get("y", 0.0))
+            ox = float(o.get("x", 0.0))
+            oy = float(o.get("y", 0.0))
+            dist_hub = distance(dx, dy, hx, hy)
+            dist_order = distance(hx, hy, ox, oy)
+            min_ticks = int(math.ceil(dist_hub / max_speed)) + int(math.ceil(dist_order / max_speed)) + 2
+            expire_t = int(o.get("expire_tick", t + min_ticks))
+            if t + min_ticks > expire_t:
+                continue
+            priority = str(o.get("priority", "STANDARD"))
+            pweight = float(self.PRIORITY_WEIGHT.get(priority, 1.0))
+            reward = float(o.get("base_reward", 0.0))
+            deadline_gap = max(0, int(o.get("deadline_tick", t)) - t)
+            pre_score = (
+                reward * pweight / (1.0 + (dist_hub + dist_order) / 400.0)
+                + 25.0 / (1.0 + deadline_gap)
+            )
+            prefiltered.append((-pre_score, oid, o))
+        prefiltered.sort(key=lambda item: (item[0], item[1]))
+
+        candidates: list[dict] = []
+        # singles: top K_SINGLE
+        for neg_score, oid, o in prefiltered[: self.M3_K_SINGLE]:
+            stats["generated"] += 1
+            stats["evaluated"] += 1
+            ev = self._evaluate_order_task(drone, o, state, env)
+            if ev.get("feasible"):
+                stats["feasible"] += 1
+                hub = env["hub_map"].get(str(o.get("hub_id")))
+                task = self._make_task_dict(did, "pickup_deliver", hub, ev, state, env)
+                candidates.append(
+                    {
+                        "drone_id": did,
+                        "mode": "pickup_deliver",
+                        "order_ids": list(ev.get("order_ids", [])),
+                        "task": task,
+                        "eval": ev,
+                        "utility": float(ev.get("utility", 0.0)),
+                        "locked": False,
+                    }
+                )
+        # batches: pairs from same hub
+        if self.M3_MAX_BATCH >= 2 and remaining_capacity > 0.0:
+            by_hub: dict[str, list[tuple]] = {}
+            for neg_score, oid, o in prefiltered:
+                hid = str(o.get("hub_id"))
+                by_hub.setdefault(hid, []).append((neg_score, oid, o))
+            pair_proposals: list[tuple] = []
+            for hid in sorted(by_hub.keys()):
+                pool = sorted(by_hub[hid], key=lambda item: (item[0], item[1]))[: self.M3_BATCH_POOL]
+                for i in range(len(pool)):
+                    for j in range(i + 1, len(pool)):
+                        oi = pool[i][2]
+                        oj = pool[j][2]
+                        if float(oi.get("weight", 0.0)) + float(oj.get("weight", 0.0)) > remaining_capacity + 1e-6:
+                            continue
+                        pair_score = pool[i][0] + pool[j][0]  # both are negative pre_scores
+                        pair_ids = tuple(sorted((str(oi.get("id")), str(oj.get("id")))))
+                        pair_proposals.append((pair_score, pair_ids, hid, oi, oj))
+            pair_proposals.sort(key=lambda item: (item[0], item[1], item[2]))
+            for pair_score, pair_ids, hid, oi, oj in pair_proposals[: self.M3_K_BATCH]:
+                stats["generated"] += 1
+                stats["evaluated"] += 1
+                ev = self._evaluate_batch_task(drone, [oi, oj], state, env)
+                if ev.get("feasible"):
+                    stats["feasible"] += 1
+                    hub = env["hub_map"].get(hid)
+                    task = self._make_task_dict(did, "pickup_deliver", hub, ev, state, env)
+                    candidates.append(
+                        {
+                            "drone_id": did,
+                            "mode": "pickup_deliver",
+                            "order_ids": list(ev.get("order_ids", [])),
+                            "task": task,
+                            "eval": ev,
+                            "utility": float(ev.get("utility", 0.0)),
+                            "locked": False,
+                        }
+                    )
+        candidates.sort(key=lambda c: (-float(c["utility"]), tuple(str(x) for x in c["order_ids"])))
+        return candidates, stats
+
+    def _match_assignments(self, state: dict, env: dict, candidates_by_drone: dict) -> tuple[dict, set]:
+        selected: dict[str, dict] = {}
+        used_orders: set[str] = set()
+        for did in sorted(candidates_by_drone.keys()):
+            for cand in candidates_by_drone[did]:
+                if cand.get("locked"):
+                    oids = [str(x) for x in cand.get("order_ids", [])]
+                    if any(oid in used_orders for oid in oids):
+                        continue
+                    selected[did] = cand
+                    for oid in oids:
+                        used_orders.add(oid)
+                    break
+        remaining_drones = [did for did in sorted(candidates_by_drone.keys()) if did not in selected]
+        while True:
+            best_key = None
+            best_did = None
+            best_cand = None
+            for did in remaining_drones:
+                if did in selected:
+                    continue
+                best_for_drone_key = None
+                best_for_drone_cand = None
+                for cand in candidates_by_drone[did]:
+                    if cand.get("locked"):
+                        continue
+                    oids = [str(x) for x in cand.get("order_ids", [])]
+                    if any(oid in used_orders for oid in oids):
+                        continue
+                    drone_key = (-float(cand.get("utility", 0.0)), tuple(oids))
+                    if best_for_drone_key is None or drone_key < best_for_drone_key:
+                        best_for_drone_key = drone_key
+                        best_for_drone_cand = cand
+                if best_for_drone_cand is None:
+                    continue
+                key = (
+                    -float(best_for_drone_cand.get("utility", 0.0)),
+                    did,
+                    tuple(str(x) for x in best_for_drone_cand.get("order_ids", [])),
+                )
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_did = did
+                    best_cand = best_for_drone_cand
+            if best_cand is None or best_did is None:
+                break
+            selected[best_did] = best_cand
+            for oid in best_cand.get("order_ids", []):
+                used_orders.add(str(oid))
+        return selected, used_orders
+
+    def _plan_assignments(self, state: dict) -> dict:
+        plan_tick = int(state.get("tick", 0))
+        if self._assignment_tick is None or self._assignment_tick != plan_tick:
+            self._assignment_version += 1
+        env = self._build_plan_env(state)
+        env["plan_version"] = self._assignment_version
+        active_drones = env["active_drones"]
+        candidates_by_drone: dict[str, list[dict]] = {}
+        stats = {"generated": 0, "evaluated": 0, "feasible": 0}
+        for drone in active_drones:
+            did = str(drone.get("id"))
+            cargo = [str(x) for x in drone.get("cargo", [])]
+            if cargo:
+                stats["generated"] += 1
+                stats["evaluated"] += 1
+                ev = self._evaluate_cargo_task(drone, state, env)
+                if ev.get("feasible"):
+                    stats["feasible"] += 1
+                    task = self._make_task_dict(did, "deliver_cargo", None, ev, state, env)
+                    candidates_by_drone[did] = [
+                        {
+                            "drone_id": did,
+                            "mode": "deliver_cargo",
+                            "order_ids": list(ev.get("order_ids", [])),
+                            "task": task,
+                            "eval": ev,
+                            "utility": float(ev.get("utility", 0.0)),
+                            "locked": True,
+                        }
+                    ]
+                else:
+                    fallback = self._fallback_task(drone, state, env)
+                    candidates_by_drone[did] = [
+                        {
+                            "drone_id": did,
+                            "mode": str(fallback.get("mode", "idle")),
+                            "order_ids": [],
+                            "task": fallback,
+                            "eval": ev,
+                            "utility": 0.0,
+                            "locked": True,
+                        }
+                    ]
+            else:
+                cand_list, cstats = self._generate_candidates(drone, state, env, set())
+                candidates_by_drone[did] = cand_list
+                for key in stats:
+                    stats[key] += int(cstats.get(key, 0))
+        selected, _used = self._match_assignments(state, env, candidates_by_drone)
+        tasks: dict[str, dict] = {}
+        assigned_orders: dict[str, str] = {}
+        for drone in active_drones:
+            did = str(drone.get("id"))
+            if did in selected:
+                task = selected[did]["task"]
+                tasks[did] = task
+                for oid in task.get("order_ids", []):
+                    assigned_orders[str(oid)] = did
+            else:
+                tasks[did] = self._fallback_task(drone, state, env)
+        tasks_sorted = {did: tasks[did] for did in sorted(tasks.keys())}
+        assigned_sorted = {oid: assigned_orders[oid] for oid in sorted(assigned_orders.keys())}
+        available_ids = {str(o.get("id")) for o in env["visible_available"]}
+        unassigned = sorted(available_ids - set(assigned_sorted.keys()))
+        plan = {
+            "tick": int(env.get("tick", 0)),
+            "plan_version": self._assignment_version,
+            "tasks": tasks_sorted,
+            "assigned_orders": assigned_sorted,
+            "unassigned_orders": unassigned,
+            "candidate_stats": stats,
+        }
+        self._assignment = plan
+        self._assignment_tick = int(env.get("tick", 0))
+        return plan
+
+    def _validate_assignment_plan(self, plan: dict, state: dict) -> list[str]:
+        errors: list[str] = []
+        if not isinstance(plan, dict):
+            return ["plan_not_dict"]
+        if not isinstance(plan.get("tick"), int):
+            errors.append("bad_tick")
+        tasks = plan.get("tasks")
+        if not isinstance(tasks, dict):
+            errors.append("tasks_not_dict")
+            tasks = {}
+        drones_by_id = {str(d.get("id")): d for d in state.get("drones", [])}
+        orders_by_id = {str(o.get("id")): o for o in state.get("orders", [])}
+        active_ids = sorted(did for did, d in drones_by_id.items() if not d.get("crashed", False))
+        task_ids = set(str(k) for k in tasks.keys())
+        for did in active_ids:
+            if did not in task_ids:
+                errors.append("missing_task:" + did)
+        for did in sorted(task_ids):
+            if did not in active_ids:
+                errors.append("unknown_or_crashed_drone:" + did)
+        assigned = plan.get("assigned_orders")
+        if not isinstance(assigned, dict):
+            errors.append("assigned_orders_not_dict")
+            assigned = {}
+        seen_orders: dict[str, str] = {}
+        max_ticks = int(state.get("max_ticks", self.max_ticks))
+        for did in sorted(task_ids):
+            task = tasks.get(did)
+            if not isinstance(task, dict):
+                errors.append("task_not_dict:" + did)
+                continue
+            mode = str(task.get("mode", ""))
+            if mode not in ("idle", "deliver_cargo", "pickup_deliver", "charge", "scan", "relay"):
+                errors.append("bad_mode:" + did)
+            oids = [str(x) for x in task.get("order_ids", [])]
+            if not isinstance(task.get("steps", []), list):
+                errors.append("bad_steps:" + did)
+            elif mode != "idle" and len(task.get("steps", [])) == 0:
+                errors.append("empty_steps:" + did)
+            if len(oids) != len(set(oids)):
+                errors.append("duplicate_order_in_task:" + did)
+            drone = drones_by_id.get(did)
+            for oid in oids:
+                if oid in seen_orders:
+                    errors.append("duplicate_order_assignment:" + oid)
+                else:
+                    seen_orders[oid] = did
+                if oid not in orders_by_id:
+                    errors.append("unknown_order:" + oid)
+                    continue
+                o = orders_by_id[oid]
+                if mode == "pickup_deliver":
+                    if o.get("status") != "AVAILABLE":
+                        errors.append("order_not_available:" + oid)
+                elif mode == "deliver_cargo":
+                    if drone is None or oid not in [str(c) for c in drone.get("cargo", [])]:
+                        errors.append("cargo_not_owned:" + oid)
+                else:
+                    errors.append("orders_in_non_order_mode:" + did)
+                if mode in ("pickup_deliver", "deliver_cargo"):
+                    pdt = task.get("predicted_deliver_ticks", {})
+                    if oid not in pdt:
+                        errors.append("missing_predicted_deliver:" + oid)
+                    else:
+                        dt = int(pdt[oid])
+                        if dt > int(o.get("expire_tick", 10**9)):
+                            errors.append("deliver_after_expire:" + oid)
+                        if dt > max_ticks - 1:
+                            errors.append("deliver_after_scenario:" + oid)
+            if drone is not None and oids:
+                wsum = sum(float(orders_by_id[oid].get("weight", 0.0)) for oid in oids if oid in orders_by_id)
+                cap = float(drone.get("max_payload", 0.0))
+                if mode == "pickup_deliver":
+                    if float(drone.get("payload_weight", 0.0)) + wsum > cap + 1e-6:
+                        errors.append("overweight_task:" + did)
+                elif mode == "deliver_cargo":
+                    if wsum > cap + 1e-6:
+                        errors.append("overweight_task:" + did)
+            if mode in ("pickup_deliver", "deliver_cargo") and drone is not None:
+                min_res = task.get("predicted_min_reserve")
+                if min_res is not None and float(min_res) + 1e-9 < self._reserve_margin(drone):
+                    errors.append("reserve_violation:" + did)
+        if set(str(k) for k in assigned.keys()) != set(seen_orders.keys()):
+            errors.append("assigned_map_mismatch")
+        else:
+            for oid, did in assigned.items():
+                if seen_orders.get(str(oid)) != str(did):
+                    errors.append("assigned_wrong_drone:" + str(oid))
+        available_ids = sorted(str(o.get("id")) for o in state.get("orders", []) if o.get("status") == "AVAILABLE")
+        unassigned = plan.get("unassigned_orders", [])
+        if not isinstance(unassigned, list):
+            errors.append("unassigned_not_list")
+        else:
+            if len(unassigned) != len(set(str(x) for x in unassigned)):
+                errors.append("duplicate_unassigned")
+            expected = sorted(set(available_ids) - set(seen_orders.keys()))
+            if sorted(str(x) for x in unassigned) != expected:
+                errors.append("unassigned_mismatch")
+        return errors
