@@ -1,5 +1,7 @@
 # Fleet Drafting & Online Task Allocation
 
+> **Status update (2026-12-28):** M4 drafting is now **implemented** in `bot.py` (`select_fleet` + `_draft_*` helpers). See [`M4_M5_PIPELINE_PLAN.md`](M4_M5_PIPELINE_PLAN.md) §0 for current constants, benchmark results, and open issues (CPU gate, Q12 K2 regression, confirmation seeds). **Cadence is every tick** — the “every 5–10 ticks / periodic re-optimization” text in §5.2/§5.4 below is superseded by `PLAN.md` and `WORK_PROCESS.md`.
+
 Status: proposed design (2026-12-28) · Engine: `Decode the Storm 2.1.0` · Deliverable: single file `bot.py` defining `SkyFleetController`
 
 Related docs:

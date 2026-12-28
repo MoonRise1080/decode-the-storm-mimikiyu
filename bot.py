@@ -36,7 +36,7 @@ LAUNCH_RESERVE = 0.10  # battery fraction that must remain when a mission is pla
 NFZ_MARGIN = 6.0
 STORM_MARGIN = 6.0
 ARRIVAL_MARGIN = 0.01  # state coordinates are rounded to 1e-3
-MAX_CANDIDATES = 6  # orders safety-checked per drone and tick
+MAX_CANDIDATES = 4  # orders safety-checked per drone and tick (total across M3 preferred + greedy)
 
 
 class SkyFleetController:
@@ -59,14 +59,35 @@ class SkyFleetController:
     M3_RESERVE_MIN = 1.5
     M3_K_SINGLE = 3
     M3_K_BATCH = 1
-    M3_MAX_BATCH = 2
+    # Q9: batching stays disabled until a batch-aware safety executor exists (M5).
+    M3_MAX_BATCH = 1
     M3_BATCH_POOL = 3
     M3_PLAN_HORIZON = 80
     M3_CHARGE_THRESHOLD_FRACTION = 0.35
+    # Q4: value-per-tick scoring constants.
+    M3_TARGET_BONUS = 1.3
+    M3_CYCLE_RETURN_WEIGHT = 0.5
+    M3_CYCLE_RECHARGE_WEIGHT = 0.5
+    # Docked drones below this battery fraction are left to the greedy charge-for-order
+    # fallback (saves evaluating M3 candidates that would fail and parallelizes charging).
+    M3_SKIP_LOW_BATTERY_FRACTION = 0.25
+
+    # M4: adaptive fleet drafting constants (Q6/Q7).
+    M4_CLASS_WEIGHT = {"SCOUT": 1.0, "RUNNER": 1.25, "HEAVY": 1.6}
+    M4_HEAVY_ONE_BONUS = 0.65
+    M4_HEAVY_EXTRA_PENALTY = 1.6
+    M4_RECON_SCOUT_BONUS = 0.75
+    M4_BALANCE_BONUS = 0.2
+    M4_IMBALANCE_WEIGHT = 0.35
+    M4_BUDGET_UTIL_WEIGHT = 0.35
+    M4_HUB_CROWD_PENALTY = 0.35
+    M4_HUB_UNUSED_BONUS = 2.0
+    M4_PAD_WEIGHT = 0.45
+    M4_BLACKOUT_PENALTY = 0.55
 
     def __init__(self, config: dict) -> None:
-        self.hubs = {h["id"]: h for h in config["hubs"]}
-        self.hub_list = [dict(h) for h in config["hubs"]]
+        self.hubs = {h["id"]: h for h in config.get("hubs", [])}
+        self.hub_list = [dict(h) for h in config.get("hubs", [])]
         self.map_size = float(config.get("map_size", 1000.0))
         self.max_ticks = int(config.get("max_ticks", 240))
         self.initial_storms = [dict(s) for s in config.get("initial_storms", [])]
@@ -80,52 +101,330 @@ class SkyFleetController:
         self._max_visible_orders = 0
         self._seen_order_ids: set[str] = set()
 
-    def select_fleet(self, config: dict) -> list[dict] | None:
-        """Draft a balanced mix of SCOUT, RUNNER, and HEAVY within budget."""
-        budget = int(config["fleet_budget"])
-        max_size = int(config["max_fleet_size"])
-        hub_ids = [h["id"] for h in config["hubs"]]
-        pattern = ["RUNNER", "SCOUT", "HEAVY"]
+    # ------------------------------------------------------------------
+    # M4: adaptive fleet drafting (pure / stateless, config-driven)
+    # ------------------------------------------------------------------
 
-        draft: list[dict] = []
-        spent = 0
-        idx = 0
-        while len(draft) < max_size:
-            dclass = pattern[idx % len(pattern)]
-            cost = int(DRONE_SPECS[dclass]["cost"])
-            if spent + cost <= budget:
-                draft.append({"drone_class": dclass, "home_hub": hub_ids[idx % len(hub_ids)]})
-                spent += cost
-                idx += 1
-            elif spent + int(DRONE_SPECS["SCOUT"]["cost"]) <= budget:
-                draft.append({"drone_class": "SCOUT", "home_hub": hub_ids[idx % len(hub_ids)]})
-                spent += int(DRONE_SPECS["SCOUT"]["cost"])
-                idx += 1
+    def _draft_specs(self, config: dict) -> dict[str, dict]:
+        """Class costs from config['drone_specs'] with DRONE_SPECS fallback (no mutation)."""
+        raw = config.get("drone_specs") if isinstance(config.get("drone_specs"), dict) else {}
+        out: dict[str, dict] = {}
+        for cls_name in ("SCOUT", "RUNNER", "HEAVY"):
+            entry = raw.get(cls_name) if isinstance(raw.get(cls_name), dict) else {}
+            base = DRONE_SPECS[cls_name]
+            try:
+                cost = int(entry.get("cost", base["cost"]))
+            except Exception:
+                cost = int(base["cost"])
+            out[cls_name] = {"cost": max(0, cost)}
+        return out
+
+    def _draft_features(self, config: dict) -> dict | None:
+        hubs_raw = config.get("hubs")
+        if not isinstance(hubs_raw, list) or not hubs_raw:
+            return None
+        hubs = []
+        for h in hubs_raw:
+            if not isinstance(h, dict) or "id" not in h:
+                return None
+            try:
+                hubs.append(
+                    {
+                        "id": str(h["id"]),
+                        "x": float(h.get("x", 0.0)),
+                        "y": float(h.get("y", 0.0)),
+                        "charge_pads": max(0.0, float(h.get("charge_pads", 1))),
+                    }
+                )
+            except Exception:
+                return None
+        hubs.sort(key=lambda h: h["id"])
+        hub_ids = [h["id"] for h in hubs]
+        map_size = float(config.get("map_size", 1000.0) or 1000.0)
+        max_ticks = int(config.get("max_ticks", 240) or 240)
+
+        # Spatial responsibility share: each sample point belongs to its nearest hub.
+        samples = [
+            (map_size * fx, map_size * fy)
+            for fx in (0.1, 0.3, 0.5, 0.7, 0.9)
+            for fy in (0.1, 0.3, 0.5, 0.7, 0.9)
+        ]
+        coverage = {hid: 0.0 for hid in hub_ids}
+        for px, py in samples:
+            best_key = None
+            best_hid = None
+            for h in hubs:
+                d2 = (h["x"] - px) ** 2 + (h["y"] - py) ** 2
+                key = (d2, h["id"])
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_hid = h["id"]
+            if best_hid is not None:
+                coverage[best_hid] += 1.0 / len(samples)
+
+        max_pads = max([h["charge_pads"] for h in hubs] + [1.0])
+        blackout_penalty = {hid: 0.0 for hid in hub_ids}
+        for b in config.get("initial_hub_blackouts", []) or []:
+            if not isinstance(b, dict):
+                continue
+            hid = str(b.get("hub_id", ""))
+            if hid not in blackout_penalty:
+                continue
+            try:
+                start_tick = int(b.get("start_tick", 10**9))
+            except Exception:
+                start_tick = 10**9
+            if start_tick <= max_ticks * 0.6:
+                blackout_penalty[hid] = max(blackout_penalty[hid], self.M4_BLACKOUT_PENALTY)
             else:
-                break
-        return draft if draft else None
+                blackout_penalty[hid] = max(blackout_penalty[hid], self.M4_BLACKOUT_PENALTY * 0.4)
+        hub_base = {}
+        for h in hubs:
+            hid = h["id"]
+            pad_share = h["charge_pads"] / max_pads if max_pads > 0.0 else 0.0
+            hub_base[hid] = 1.0 * coverage[hid] + self.M4_PAD_WEIGHT * pad_share - blackout_penalty[hid]
+
+        zones = [z for z in (config.get("initial_recon_zones") or []) if isinstance(z, dict)]
+        zones_sorted = sorted(
+            zones,
+            key=lambda z: (
+                int(z.get("active_tick", 0)),
+                -int(z.get("hidden_order_count", 0)),
+                str(z.get("id", "")),
+            ),
+        )
+        anchor_zone = zones_sorted[0] if zones_sorted else None
+        specs = self._draft_specs(config)
+        return {
+            "hubs": hubs,
+            "hub_ids": hub_ids,
+            "hub_base": hub_base,
+            "coverage": coverage,
+            "pad_share": {h["id"]: (h["charge_pads"] / max_pads if max_pads > 0.0 else 0.0) for h in hubs},
+            "has_recon": bool(zones_sorted),
+            "recon_count": len(zones_sorted),
+            "anchor_zone": anchor_zone,
+            "specs": specs,
+            "has_heavy_option": any(int(s["cost"]) > 0 for s in [specs["HEAVY"]]),
+        }
+
+    def _enumerate_draft_mixes(self, features: dict, budget: int, max_size: int) -> list[dict]:
+        specs = features["specs"]
+        c_s = int(specs["SCOUT"]["cost"])
+        c_r = int(specs["RUNNER"]["cost"])
+        c_h = int(specs["HEAVY"]["cost"])
+        mixes: list[dict] = []
+        for n_h in range(max_size + 1):
+            for n_r in range(max_size - n_h + 1):
+                for n_s in range(max_size - n_h - n_r + 1):
+                    size = n_s + n_r + n_h
+                    if size <= 0:
+                        continue
+                    spent = n_s * c_s + n_r * c_r + n_h * c_h
+                    if spent > budget:
+                        continue
+                    mixes.append(
+                        {
+                            "SCOUT": n_s,
+                            "RUNNER": n_r,
+                            "HEAVY": n_h,
+                            "size": size,
+                            "cost": spent,
+                        }
+                    )
+        return mixes
+
+    def _score_draft_mix(self, mix: dict, features: dict, budget: int) -> float:
+        weights = self.M4_CLASS_WEIGHT
+        score = (
+            mix["SCOUT"] * weights["SCOUT"]
+            + mix["RUNNER"] * weights["RUNNER"]
+            + mix["HEAVY"] * weights["HEAVY"]
+        )
+        if mix["HEAVY"] == 1:
+            score += self.M4_HEAVY_ONE_BONUS
+        elif mix["HEAVY"] >= 2:
+            score -= self.M4_HEAVY_EXTRA_PENALTY * (mix["HEAVY"] - 1)
+        if features.get("has_recon") and mix["SCOUT"] >= 1:
+            score += self.M4_RECON_SCOUT_BONUS
+        present = sum(1 for cls_name in ("SCOUT", "RUNNER", "HEAVY") if mix[cls_name] > 0)
+        if present >= 3:
+            score += self.M4_BALANCE_BONUS
+        # Balance Runners and Scouts: penalize lopsided S/R mixes.
+        score -= self.M4_IMBALANCE_WEIGHT * abs(mix["SCOUT"] - mix["RUNNER"])
+        score += self.M4_BUDGET_UTIL_WEIGHT * (mix["cost"] / float(max(1, budget)))
+        return score
+
+    def _allocate_home_hubs(self, counts: dict[str, int], features: dict, config: dict) -> list[dict]:
+        hubs = features["hubs"]
+        hub_base = features["hub_base"]
+        counts_by_hub = {hid: 0 for hid in features["hub_ids"]}
+        draft: list[dict] = []
+        n_s = int(counts.get("SCOUT", 0))
+        n_r = int(counts.get("RUNNER", 0))
+        n_h = int(counts.get("HEAVY", 0))
+
+        # Place one SCOUT at the hub nearest the anchor recon zone (earliest opening, most hidden orders).
+        anchor_zone = features.get("anchor_zone")
+        if n_s > 0 and isinstance(anchor_zone, dict):
+            try:
+                zx = float(anchor_zone.get("x", 0.0))
+                zy = float(anchor_zone.get("y", 0.0))
+                anchor_hub = min(
+                    hubs,
+                    key=lambda h: ((h["x"] - zx) ** 2 + (h["y"] - zy) ** 2, h["id"]),
+                )
+                hid = anchor_hub["id"]
+                counts_by_hub[hid] += 1
+                draft.append({"drone_class": "SCOUT", "home_hub": hid})
+                n_s -= 1
+            except Exception:
+                pass
+
+        pending: list[tuple[str, int]] = [("HEAVY", n_h), ("RUNNER", n_r), ("SCOUT", n_s)]
+        for cls_name, count in pending:
+            for _ in range(max(0, count)):
+                best_key = None
+                best_hid = None
+                for h in hubs:
+                    hid = h["id"]
+                    cnt = counts_by_hub[hid]
+                    score = hub_base.get(hid, 0.0) - self.M4_HUB_CROWD_PENALTY * cnt
+                    if cnt == 0:
+                        score += self.M4_HUB_UNUSED_BONUS
+                    key = (-score, hid)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_hid = hid
+                if best_hid is None:
+                    break
+                counts_by_hub[best_hid] += 1
+                draft.append({"drone_class": cls_name, "home_hub": best_hid})
+        return draft
+
+    def _draft_fallback(self, config: dict) -> list[dict] | None:
+        try:
+            hubs = config.get("hubs")
+            if not isinstance(hubs, list) or not hubs:
+                return None
+            budget = int(config.get("fleet_budget", 0))
+            max_size = int(config.get("max_fleet_size", 0))
+            if budget <= 0 or max_size <= 0:
+                return None
+            specs = self._draft_specs(config)
+            cheapest = min(("SCOUT", "RUNNER", "HEAVY"), key=lambda c: (specs[c]["cost"], c))
+            if specs[cheapest]["cost"] > budget:
+                return None
+            hub_id = str(hubs[0].get("id")) if isinstance(hubs[0], dict) else None
+            if hub_id is None:
+                return None
+            return [{"drone_class": cheapest, "home_hub": hub_id}]
+        except Exception:
+            return None
+
+    def select_fleet(self, config: dict) -> list[dict] | None:
+        """Q6/Q7: enumerate feasible (S,R,H) mixes, score with config features, allocate hubs."""
+        try:
+            if not isinstance(config, dict):
+                return None
+            budget = int(config.get("fleet_budget", 0))
+            max_size = int(config.get("max_fleet_size", 0))
+            if budget <= 0 or max_size <= 0:
+                return None
+            features = self._draft_features(config)
+            if features is None:
+                return None
+            mixes = self._enumerate_draft_mixes(features, budget, max_size)
+            if not mixes:
+                return None
+            best_mix = None
+            best_key = None
+            for mix in mixes:
+                score = self._score_draft_mix(mix, features, budget)
+                key = (
+                    -score,
+                    -mix["cost"],
+                    -mix["size"],
+                    -mix["HEAVY"],
+                    -mix["RUNNER"],
+                    -mix["SCOUT"],
+                )
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_mix = mix
+            if best_mix is None:
+                return None
+            counts = {
+                "SCOUT": int(best_mix["SCOUT"]),
+                "RUNNER": int(best_mix["RUNNER"]),
+                "HEAVY": int(best_mix["HEAVY"]),
+            }
+            draft = self._allocate_home_hubs(counts, features, config)
+            if not draft:
+                return self._draft_fallback(config)
+            # Final structural validation before returning (plain list of dicts, budget respected).
+            specs = features["specs"]
+            cost = 0
+            valid_hubs = set(features["hub_ids"])
+            for item in draft:
+                cls_name = item.get("drone_class")
+                hid = item.get("home_hub")
+                if cls_name not in specs or hid not in valid_hubs:
+                    return self._draft_fallback(config)
+                cost += int(specs[cls_name]["cost"])
+            if cost > budget or not (1 <= len(draft) <= max_size):
+                return self._draft_fallback(config)
+            return draft
+        except Exception:
+            return self._draft_fallback(config)
 
     def decide(self, state: dict) -> list[dict]:
-        """Starter order choice, but every flight must be battery-safe through to a powered hub."""
+        """Every-tick planner: M3 suggests orders, safety code flies and has the final say (Q3)."""
         tick = int(state["tick"])
         hazards = self.forecast_hazards(state, HAZARD_HORIZON)
         orders = {o["id"]: o for o in state["orders"]}
         available = [o for o in state["orders"] if o["status"] == "AVAILABLE"]
         available_ids = {o["id"] for o in available}
-        alive = {d["id"] for d in state["drones"] if not d["crashed"] and not d["cargo"]}
-        # Keep each drone's pickup target until it is gone, so drones do not change course every tick.
-        self._seek = {did: oid for did, oid in self._seek.items() if did in alive and oid in available_ids}
-        claimed = set(self._seek.values())
+        alive_empty = {d["id"] for d in state["drones"] if not d["crashed"] and not d["cargo"]}
+        # Current target memory only (bonus for the previous target); never a hard lock.
+        self._seek = {did: oid for did, oid in self._seek.items() if did in alive_empty and oid in available_ids}
+
+        # Fresh M3 assignment every tick; the safety executor below decides whether it is flyable.
+        try:
+            plan = self._plan_assignments(state, include_loaded_cargo=False, precomputed_hazards=hazards)
+        except Exception:
+            plan = {}
+        ranked = plan.get("ranked_order_choices", {}) if isinstance(plan, dict) else {}
+        # Orders assigned to one drone are hidden from every other drone for this whole tick.
+        owner: dict[str, str] = {}
+        if isinstance(plan, dict):
+            for oid, did in sorted(plan.get("assigned_orders", {}).items()):
+                owner[str(oid)] = str(did)
 
         actions: list[dict] = []
         for drone in state["drones"]:
             if drone["crashed"]:
                 continue
+            did = drone["id"]
             if any(oid in orders for oid in drone["cargo"]):
                 act = self._act_loaded(drone, orders, tick, hazards)
             else:
-                act = self._act_empty(drone, available, claimed, tick, hazards)
+                pref_raw = ranked.get(did, []) if isinstance(ranked, dict) else []
+                preferred_ids: list[str] = []
+                for item in pref_raw:
+                    if isinstance(item, (list, tuple)):
+                        if len(item) == 1:
+                            preferred_ids.append(str(item[0]))
+                    else:
+                        preferred_ids.append(str(item))
+                act = self._act_empty(drone, available, owner, preferred_ids, tick, hazards)
             actions.append(self._guard_action(act, drone, orders, hazards["hubs"]))
+
+        # Prune target memory for drones that no longer qualify.
+        final_empty = {
+            d["id"] for d in state["drones"] if not d["crashed"] and not d["cargo"]
+        }
+        self._seek = {did: oid for did, oid in self._seek.items() if did in final_empty and oid in available_ids}
         return actions
 
     # ------------------------------------------------------------------
@@ -149,68 +448,145 @@ class SkyFleetController:
                 return h
         return None
 
-    def _obstacles(self, body: dict, tx: float, ty: float, tick: int, hazards: dict, avoid_storms: bool) -> list[tuple]:
+    def _obstacles(self, body: dict, tx: float, ty: float, tick: int, hazards: dict, avoid_storms: bool, env: dict | None = None) -> list[tuple]:
         """Circles (x, y, radius) to route around, placed where they will be when the drone gets there."""
         x, y, speed = body["x"], body["y"], body["max_speed"]
+        hypot = math.hypot
         out: list[tuple] = []
+        target_d = hypot(tx - x, ty - y)
         for z in hazards["nfz_known"]:
+            zs = int(z.get("start_tick", -10**9))
+            ze = int(z.get("end_tick", 10**9))
+            if ze < tick - 2 or zs > tick + 100:
+                continue
             zx, zy, core = float(z["x"]), float(z["y"]), float(z["radius"])
             r = core + NFZ_MARGIN
-            d = distance(x, y, zx, zy)
+            d = hypot(zx - x, zy - y)
+            td = hypot(tx - zx, ty - zy)
+            if d <= core:
+                continue
             enter = tick + max(0.0, (d - r) / speed) - 2
             leave = tick + 1.5 * (d + r) / speed + 2
-            td = distance(tx, ty, zx, zy)
             if td <= r:
-                leave = tick + 1.2 * distance(x, y, tx, ty) / speed + 1  # stops inside: only the arrival matters
-            if d <= core or z["start_tick"] > leave or z["end_tick"] < enter:
+                leave = tick + 1.2 * target_d / speed + 1  # stops inside: only the arrival matters
+            if zs > leave or ze < enter:
                 continue
             if core < td <= r:
                 r = max(core, td - 0.5)
             out.append((zx, zy, r if d > r else d * 0.9999, "nfz"))
         if avoid_storms:
-            env_now = self._env_at(hazards, tick)["danger_storms"]
+            env_now = (env if env is not None else self._env_at(hazards, tick))["danger_storms"]
+            start_tick = hazards.get("start_tick", tick)
+            end_tick = hazards.get("end_tick", tick)
+            by_tick = hazards["by_tick"]
             for k, now in enumerate(env_now):
-                d = distance(x, y, now["x"], now["y"])
-                circles = [self._env_at(hazards, tick + int(d / speed))["danger_storms"][k]]
+                d = hypot(now["x"] - x, now["y"] - y)
+                ft = tick + int(d / speed)
+                if ft < start_tick:
+                    ft = start_tick
+                elif ft > end_tick:
+                    ft = end_tick
+                circles = [by_tick[ft]["danger_storms"][k]]
                 if d <= now["radius"] + 2.0 * speed:
                     circles.append(now)
                 for s in circles:
-                    d = distance(x, y, s["x"], s["y"])
+                    d_s = hypot(s["x"] - x, s["y"] - y)
+                    target_d_s = hypot(tx - s["x"], ty - s["y"])
                     # A storm over the start or the target cannot be routed around.
-                    if d <= s["radius"] or distance(tx, ty, s["x"], s["y"]) <= s["radius"]:
+                    if d_s <= s["radius"] or target_d_s <= s["radius"]:
                         continue
-                    r = min(s["radius"] + STORM_MARGIN, d * 0.9999, distance(tx, ty, s["x"], s["y"]) * 0.9999)
+                    r = min(s["radius"] + STORM_MARGIN, d_s * 0.9999, target_d_s * 0.9999)
                     out.append((s["x"], s["y"], r, "storm"))
         return out
 
     def _pick_waypoint(self, x: float, y: float, tx: float, ty: float, speed: float, circles: list[tuple]) -> tuple | None:
         """Target itself if the line is clear, else the best clear tangent point; None if boxed in."""
-
-        def clear(px: float, py: float) -> bool:
-            return not any(segment_intersects_circle(x, y, px, py, c[0], c[1], c[2] - 0.01) for c in circles)
-
-        if clear(tx, ty):
+        # Inlined allocation-free segment-circle tests for the direct line first.
+        seg_x = tx - x
+        seg_y = ty - y
+        seg_sq = seg_x * seg_x + seg_y * seg_y
+        blocked = False
+        if seg_sq <= 1e-12:
+            for c in circles:
+                rr = c[2] - 0.01
+                if rr < 0.0:
+                    continue
+                ddx = c[0] - x
+                ddy = c[1] - y
+                if ddx * ddx + ddy * ddy <= rr * rr:
+                    blocked = True
+                    break
+        else:
+            for c in circles:
+                rr = c[2] - 0.01
+                if rr < 0.0:
+                    continue
+                tt = ((c[0] - x) * seg_x + (c[1] - y) * seg_y) / seg_sq
+                if tt < 0.0:
+                    tt = 0.0
+                elif tt > 1.0:
+                    tt = 1.0
+                ddx = c[0] - (x + tt * seg_x)
+                ddy = c[1] - (y + tt * seg_y)
+                if ddx * ddx + ddy * ddy <= rr * rr:
+                    blocked = True
+                    break
+        if not blocked:
             return tx, ty
         best = None
+        map_lo = 5.0
+        map_hi = self.map_size - 5.0
         for cx, cy, r, _ in circles:
-            d = distance(x, y, cx, cy)
+            d = math.hypot(cx - x, cy - y)
             base = math.atan2(cy - y, cx - x)
             half = math.asin(min(1.0, r / d))
             length = max(speed, math.sqrt(max(0.0, d * d - r * r)))
             for side in (-1.0, 1.0):
                 wx = x + length * math.cos(base + side * half)
                 wy = y + length * math.sin(base + side * half)
-                if not (5.0 <= wx <= self.map_size - 5.0 and 5.0 <= wy <= self.map_size - 5.0) or not clear(wx, wy):
+                if not (map_lo <= wx <= map_hi and map_lo <= wy <= map_hi):
                     continue
-                cost = length + distance(wx, wy, tx, ty)
+                cseg_x = wx - x
+                cseg_y = wy - y
+                cseg_sq = cseg_x * cseg_x + cseg_y * cseg_y
+                clear = True
+                if cseg_sq <= 1e-12:
+                    for c in circles:
+                        rr = c[2] - 0.01
+                        if rr < 0.0:
+                            continue
+                        ddx = c[0] - x
+                        ddy = c[1] - y
+                        if ddx * ddx + ddy * ddy <= rr * rr:
+                            clear = False
+                            break
+                else:
+                    for c in circles:
+                        rr = c[2] - 0.01
+                        if rr < 0.0:
+                            continue
+                        tt = ((c[0] - x) * cseg_x + (c[1] - y) * cseg_y) / cseg_sq
+                        if tt < 0.0:
+                            tt = 0.0
+                        elif tt > 1.0:
+                            tt = 1.0
+                        ddx = c[0] - (x + tt * cseg_x)
+                        ddy = c[1] - (y + tt * cseg_y)
+                        if ddx * ddx + ddy * ddy <= rr * rr:
+                            clear = False
+                            break
+                if not clear:
+                    continue
+                cost = length + math.hypot(tx - wx, ty - wy)
                 if best is None or cost < best[0] - 1e-9:
                     best = (cost, wx, wy)
         return (best[1], best[2]) if best is not None else None
 
-    def _steer(self, body: dict, tx: float, ty: float, tick: int, hazards: dict, avoid_storms: bool) -> tuple[float, float, bool]:
+    def _steer(self, body: dict, tx: float, ty: float, tick: int, hazards: dict, avoid_storms: bool, env: dict | None = None) -> tuple[float, float, bool]:
         """Wind-corrected MOVE target for this tick, and whether storms changed the route."""
-        env = self._env_at(hazards, tick)
-        circles = self._obstacles(body, tx, ty, tick, hazards, avoid_storms)
+        if env is None:
+            env = self._env_at(hazards, tick)
+        circles = self._obstacles(body, tx, ty, tick, hazards, avoid_storms, env=env)
         way = self._pick_waypoint(body["x"], body["y"], tx, ty, body["max_speed"], circles) if circles else (tx, ty)
         deflected = way != (tx, ty) and any(c[3] == "storm" for c in circles)
         if way is None:
@@ -218,25 +594,39 @@ class SkyFleetController:
             way = self._pick_waypoint(body["x"], body["y"], tx, ty, body["max_speed"], nfz_only) or (tx, ty)
         speed = body["max_speed"]
         # Same radii as _simulate_move uses in _fly, so the heading matches the simulated speed.
-        if in_storm(body["x"], body["y"], env["danger_storms"]):
-            speed *= STORM_SPEED_MULT
-        if in_nfz(body["x"], body["y"], env["nfzs"]):
-            speed *= NFZ_SPEED_MULT
-        ax, ay = self.wind_corrected_target(body["x"], body["y"], way[0], way[1], speed, env["wind"])
+        bx, by = body["x"], body["y"]
+        for s in env["danger_storms"]:
+            rr = float(s["radius"])
+            ddx = float(s["x"]) - bx
+            ddy = float(s["y"]) - by
+            if ddx * ddx + ddy * ddy <= rr * rr:
+                speed *= STORM_SPEED_MULT
+                break
+        for z in env["nfzs"]:
+            if z.get("status", "ACTIVE") != "ACTIVE":
+                continue
+            rr = float(z["radius"])
+            ddx = float(z["x"]) - bx
+            ddy = float(z["y"]) - by
+            if ddx * ddx + ddy * ddy <= rr * rr:
+                speed *= NFZ_SPEED_MULT
+                break
+        ax, ay = self.wind_corrected_target(bx, by, way[0], way[1], speed, env["wind"])
         return ax, ay, deflected
 
     def _fly(self, body: dict, tx: float, ty: float, radius: float, tick: int, hazards: dict, reserve: float, avoid_storms: bool) -> dict:
         """Fly until within radius of the target. Fails on low battery, a new NFZ entry, or running out of ticks."""
         cur = dict(body)
-        out = {"ok": False, "body": cur, "aim": None, "tick": tick, "nfz": 0, "deflected": False}
+        out = {"ok": False, "body": cur, "aim": None, "tick": tick, "nfz": 0, "deflected": False, "reason": "ticks"}
         for _ in range(MAX_FLIGHT_TICKS):
-            if distance(cur["x"], cur["y"], tx, ty) <= radius:
+            if math.hypot(cur["x"] - tx, cur["y"] - ty) <= radius:
                 out["ok"] = True
+                out["reason"] = "ok"
                 return out
             if out["tick"] >= self.max_ticks:
                 return out
             env = self._env_at(hazards, out["tick"])
-            ax, ay, deflected = self._steer(cur, tx, ty, out["tick"], hazards, avoid_storms)
+            ax, ay, deflected = self._steer(cur, tx, ty, out["tick"], hazards, avoid_storms, env=env)
             sim = self._simulate_move(cur, ax, ay, env["wind"], env["danger_storms"], env["nfzs"])
             if out["aim"] is None:
                 out["aim"] = (ax, ay)
@@ -244,9 +634,11 @@ class SkyFleetController:
             if sim["nfz_hit_id"] is not None:
                 out["nfz"] += 1
                 if not sim["nfz_start"]:
+                    out["reason"] = "nfz"
                     return out
             cur["battery"] -= sim["drain"]
             if cur["battery"] < reserve:
+                out["reason"] = "battery"
                 return out
             cur["x"], cur["y"] = sim["new_x"], sim["new_y"]
             out["tick"] += 1
@@ -254,6 +646,16 @@ class SkyFleetController:
 
     def _flight(self, body: dict, tx: float, ty: float, radius: float, tick: int, hazards: dict, reserve: float) -> dict:
         """Best of routing around storms and flying through them (by battery left)."""
+        # Cheap best-case straight-line lower bound: prune hopeless targets without simulating.
+        straight = distance(body["x"], body["y"], tx, ty) - radius
+        if straight > 1e-9:
+            spec = DRONE_SPECS.get(body.get("drone_class", "SCOUT"), DRONE_SPECS["SCOUT"])
+            best_speed = max(1.0, float(body.get("max_speed", spec["max_speed"])) + float(hazards.get("max_wind_drift", 15.0)))
+            ticks_lb = max(1, int(math.ceil(straight / best_speed)))
+            payload = float(body.get("payload_weight", 0.0))
+            min_drain = ticks_lb * (float(spec["base_drain"]) + WEIGHT_DRAIN_COEFF * payload) + DIST_DRAIN_COEFF * straight
+            if float(body.get("battery", 0.0)) - min_drain < reserve - 1e-9:
+                return {"ok": False, "body": dict(body), "aim": None, "tick": tick, "nfz": 0, "deflected": False, "reason": "battery"}
         around = self._fly(body, tx, ty, radius, tick, hazards, reserve, True)
         if not around["deflected"]:
             return around
@@ -296,7 +698,9 @@ class SkyFleetController:
         """
         reserve = LAUNCH_RESERVE * body["max_battery"] if launch else self._reserve(body)
         flight = self._flight(body, order["x"], order["y"], DELIVERY_RADIUS - ARRIVAL_MARGIN, tick, hazards, reserve)
-        out = {"ok": False, "aim": flight["aim"], "deliver_tick": flight["tick"], "nfz": flight["nfz"]}
+        out = {"ok": False, "aim": flight["aim"], "deliver_tick": flight["tick"], "nfz": flight["nfz"], "battery_fail": False}
+        if not flight["ok"] and flight.get("reason") == "battery":
+            out["battery_fail"] = True
         value = self.forecast_order_value(order, {"deliver_tick": flight["tick"]}, {})
         if not flight["ok"] or flight["tick"] >= self.max_ticks or value["classification"] == "missed":
             return out
@@ -306,6 +710,7 @@ class SkyFleetController:
         end["battery"] -= drain
         end["payload_weight"] = max(0.0, end["payload_weight"] - order["weight"])
         if end["battery"] < reserve or violation:
+            out["battery_fail"] = end["battery"] < reserve
             return out
         if flight["tick"] + 1 >= self.max_ticks:
             out["ok"] = True
@@ -314,6 +719,8 @@ class SkyFleetController:
         if back is not None:
             out["ok"] = True
             out["nfz"] += back["nfz"]
+        else:
+            out["battery_fail"] = True
         return out
 
     def _move(self, drone: dict, aim: tuple | None, label: str) -> dict:
@@ -344,32 +751,107 @@ class SkyFleetController:
             return {"type": "UNLOAD", "drone_id": did, "hub_id": here["id"], "order_ids": [o["id"] for o in cargo], "debug_label": "unload_unsafe"}
         return self._divert(drone, tick, hazards, cargo)
 
-    def _act_empty(self, drone: dict, available: list[dict], claimed: set[str], tick: int, hazards: dict) -> dict:
+    def _act_empty(
+        self,
+        drone: dict,
+        available: list[dict],
+        owner: dict[str, str],
+        preferred_ids: list[str],
+        tick: int,
+        hazards: dict,
+    ) -> dict:
         did = drone["id"]
         here = self._dock(drone, hazards["hubs"])
         body = self._body(drone)
         full = self._body(drone, battery=drone["max_battery"])
         mine = self._seek.get(did)
-        fits = [o for o in available if o["weight"] <= drone["max_payload"] and (o["id"] == mine or o["id"] not in claimed)]
         can_charge = drone["battery"] < drone["max_battery"] - 0.01
+        by_id = {o["id"]: o for o in available}
+        tried: set[str] = set()
+        flights: dict[str, dict] = {}
 
-        # 1. Load the best local order this drone can finish safely, or charge for it.
-        if here is not None:
-            local = [o for o in fits if o["hub_id"] == here["id"]]
-            local.sort(key=lambda o: (-self.PRIORITY_RANK.get(o["priority"], 1), -o["base_reward"], o["deadline_tick"], o["id"]))
-            for o in local[:MAX_CANDIDATES]:
+        def usable(o: dict) -> bool:
+            if o["weight"] > drone["max_payload"] + 1e-6:
+                return False
+            own = owner.get(o["id"])
+            return own is None or own == did
+
+        def try_order(o: dict, tag: str) -> dict | None:
+            oid = o["id"]
+            tried.add(oid)
+            if not usable(o):
+                return None
+            # Local pickup at the hub we are docked at.
+            if here is not None and o["hub_id"] == here["id"]:
                 loaded = {"payload_weight": o["weight"]}
                 mission = self._mission({**body, **loaded}, o, tick + 1, hazards)
                 if mission["ok"] and mission["nfz"] == 0:
-                    self._seek.pop(did, None)
-                    claimed.add(o["id"])
-                    return {"type": "LOAD", "drone_id": did, "hub_id": here["id"], "order_ids": [o["id"]], "debug_label": f"load_{o['priority'][:4]}"}
-                if can_charge and self._mission({**full, **loaded}, o, tick + 1 + self._charge_ticks(drone), hazards)["ok"]:
-                    claimed.discard(self._seek.pop(did, None))
+                    owner[oid] = did
+                    self._seek[did] = oid
+                    return {
+                        "type": "LOAD",
+                        "drone_id": did,
+                        "hub_id": here["id"],
+                        "order_ids": [oid],
+                        "debug_label": f"{tag}_load_{o['priority'][:4]}",
+                    }
+                if (
+                    can_charge
+                    and mission.get("battery_fail")
+                    and self._mission({**full, **loaded}, o, tick + 1 + self._charge_ticks(drone), hazards)["ok"]
+                ):
+                    self._seek[did] = oid
                     return self._recharge(drone, here, tick, hazards)
+                return None
+            # Remote pickup: fly to the order's hub, then complete the whole trip safely.
+            hub = self.hubs[o["hub_id"]]
+            if hub["id"] not in flights:
+                flights[hub["id"]] = self._flight(
+                    body, hub["x"], hub["y"], HUB_DOCK_RADIUS - ARRIVAL_MARGIN, tick, hazards, self._reserve(body)
+                )
+            flight = flights[hub["id"]]
+            if not flight["ok"] or (here is not None and flight["nfz"]):
+                return None
+            arrived = {**flight["body"], "payload_weight": o["weight"]}
+            start = flight["tick"] + 1
+            ok = self._mission(arrived, o, start, hazards)["ok"]
+            if not ok and self._hub_ready_tick(hub["id"], flight["tick"], hazards) == flight["tick"]:
+                start += self._charge_ticks(arrived)
+                ok = self._mission({**arrived, "battery": drone["max_battery"]}, o, start, hazards)["ok"]
+            if ok:
+                owner[oid] = did
+                self._seek[did] = oid
+                return self._move(drone, flight["aim"], f"{tag}_seek_{hub['id']}")
+            return None
 
-        # 2. Fly to a hub with an order this drone could then finish safely.
-        remote = [o for o in fits if here is None or o["hub_id"] != here["id"]]
+        # 1. M3 ranked suggestions first (the chosen assignment is first in this list).
+        for oid in preferred_ids:
+            if len(tried) >= MAX_CANDIDATES:
+                break
+            o = by_id.get(oid)
+            if o is None or oid in tried or not usable(o):
+                continue
+            act = try_order(o, "m3")
+            if act is not None:
+                return act
+
+        # 2. Greedy fallback: local hub orders first, then remote hubs.
+        local = [
+            o for o in available
+            if o["id"] not in tried and usable(o) and here is not None and o["hub_id"] == here["id"]
+        ]
+        local.sort(key=lambda o: (-self.PRIORITY_RANK.get(o["priority"], 1), -o["base_reward"], o["deadline_tick"], o["id"]))
+        for o in local:
+            if len(tried) >= MAX_CANDIDATES:
+                break
+            act = try_order(o, "gr")
+            if act is not None:
+                return act
+
+        remote = [
+            o for o in available
+            if o["id"] not in tried and usable(o) and (here is None or o["hub_id"] != here["id"])
+        ]
         remote.sort(
             key=lambda o: (
                 o["id"] != mine,
@@ -379,28 +861,15 @@ class SkyFleetController:
                 o["id"],
             )
         )
-        flights: dict[str, dict] = {}
-        for o in remote[:MAX_CANDIDATES]:
-            hub = self.hubs[o["hub_id"]]
-            if hub["id"] not in flights:
-                flights[hub["id"]] = self._flight(body, hub["x"], hub["y"], HUB_DOCK_RADIUS - ARRIVAL_MARGIN, tick, hazards, self._reserve(body))
-            flight = flights[hub["id"]]
-            if not flight["ok"] or (here is not None and flight["nfz"]):
-                continue
-            arrived = {**flight["body"], "payload_weight": o["weight"]}
-            start = flight["tick"] + 1
-            ok = self._mission(arrived, o, start, hazards)["ok"]
-            if not ok and self._hub_ready_tick(hub["id"], flight["tick"], hazards) == flight["tick"]:
-                start += self._charge_ticks(arrived)
-                ok = self._mission({**arrived, "battery": drone["max_battery"]}, o, start, hazards)["ok"]
-            if ok:
-                claimed.discard(mine)
-                claimed.add(o["id"])
-                self._seek[did] = o["id"]
-                return self._move(drone, flight["aim"], f"seek_{hub['id']}")
-        claimed.discard(self._seek.pop(did, None))
+        for o in remote:
+            if len(tried) >= MAX_CANDIDATES:
+                break
+            act = try_order(o, "gr")
+            if act is not None:
+                return act
 
         # 3. Nothing safe to do: charge, park, or head for a hub.
+        self._seek.pop(did, None)
         if here is not None:
             if can_charge:
                 return self._recharge(drone, here, tick, hazards)
@@ -442,7 +911,12 @@ class SkyFleetController:
         hub = self._best_hub({**body, "battery": max(0.0, body["battery"] - toll)}, tick, no_nfz, 0.05, False)
         if hub is not None:
             return self._move(drone, hub["aim"], f"escape_{hub['hub']['id']}")
-        # Nothing is reachable as forecast: take the route that gets closest to a hub.
+        # Nothing is reachable in time: survive first (Q12). Hovering outside an active NFZ
+        # drains far less than a doomed move toward a hub and can outlast the hazard window.
+        survival = self._survival_action(drone, tick, hazards)
+        if survival is not None:
+            return survival
+        # Fallback: take the route that gets closest to a hub.
         best = None
         for h in hazards["hubs"]:
             for avoid in (True, False):
@@ -451,6 +925,64 @@ class SkyFleetController:
                 if best is None or left < best[0]:
                     best = (left, flight["aim"])
         return self._move(drone, best[1], "emergency")
+
+    def _survival_action(self, drone: dict, tick: int, hazards: dict) -> dict | None:
+        """Last-resort action that keeps an airborne drone alive without new NFZ violations."""
+        env = self._env_at(hazards, tick)
+        x = float(drone["x"])
+        y = float(drone["y"])
+        battery = float(drone["battery"])
+        did = drone["id"]
+        idle_drain, nfz_here = self._stationary_drain(
+            x, y, hazards["hubs"], env["danger_storms"], env["nfzs"], "idle"
+        )
+        # Hovering outside an active NFZ costs only 0.6/tick (or storm-scaled), far less than moving.
+        if not nfz_here and battery > idle_drain + 0.05:
+            return {"type": "IDLE", "drone_id": did, "debug_label": "survive_hover"}
+        # If inside an active NFZ (or hover would be fatal), try one-step safe escapes.
+        speed = float(drone["max_speed"])
+        candidates: list[tuple[float, float]] = []
+        for z in env["nfzs"]:
+            if z.get("status", "ACTIVE") != "ACTIVE":
+                continue
+            zx, zy, zr = float(z["x"]), float(z["y"]), float(z["radius"])
+            d = math.hypot(x - zx, y - zy)
+            if d <= zr + 1e-9:
+                if d > 1e-6:
+                    ux, uy = (x - zx) / d, (y - zy) / d
+                else:
+                    ux, uy = 1.0, 0.0
+                reach = zr - d + speed + 12.0
+                candidates.append((x + ux * reach, y + uy * reach))
+        for k in range(8):
+            ang = 2.0 * math.pi * k / 8.0
+            candidates.append((x + math.cos(ang) * (speed + 12.0), y + math.sin(ang) * (speed + 12.0)))
+        best = None
+        best_key = None
+        for tx, ty in candidates:
+            tx = max(0.0, min(self.map_size, tx))
+            ty = max(0.0, min(self.map_size, ty))
+            sim = self._simulate_move(drone, tx, ty, env["wind"], env["danger_storms"], env["nfzs"])
+            nb = battery - float(sim["drain"])
+            if nb <= 0.05:
+                continue
+            nx, ny = sim["new_x"], sim["new_y"]
+            nfz_after = in_nfz(nx, ny, env["nfzs"])
+            storm_after = in_storm(nx, ny, env["danger_storms"])
+            key = (
+                1 if sim["nfz_hit_id"] is not None else 0,
+                1 if nfz_after else 0,
+                1 if storm_after else 0,
+                -nb,
+                tx,
+                ty,
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best = (tx, ty)
+        if best is not None:
+            return self._move(drone, best, "survive_escape")
+        return None
 
     def _active_nfz_toll(self, hazards: dict, tick: int) -> float:
         """Battery allowance for crossing an active NFZ (at most a few ticks inside)."""
@@ -786,8 +1318,24 @@ class SkyFleetController:
         start_x = float(drone["x"])
         start_y = float(drone["y"])
         map_size = self.map_size
-        storm_start = in_storm(start_x, start_y, storms)
-        nfz_start = in_nfz(start_x, start_y, active_nfzs)
+        storm_start = False
+        for s in storms:
+            rr = float(s["radius"])
+            ddx = float(s["x"]) - start_x
+            ddy = float(s["y"]) - start_y
+            if ddx * ddx + ddy * ddy <= rr * rr:
+                storm_start = True
+                break
+        nfz_start = False
+        for z in active_nfzs:
+            if z.get("status", "ACTIVE") != "ACTIVE":
+                continue
+            rr = float(z["radius"])
+            ddx = float(z["x"]) - start_x
+            ddy = float(z["y"]) - start_y
+            if ddx * ddx + ddy * ddy <= rr * rr:
+                nfz_start = True
+                break
         eff_speed = float(drone["max_speed"])
         if storm_start:
             eff_speed *= STORM_SPEED_MULT
@@ -810,12 +1358,48 @@ class SkyFleetController:
         nx = max(0.0, min(map_size, start_x + move_dx))
         ny = max(0.0, min(map_size, start_y + move_dy))
         actual_dist = math.hypot(nx - start_x, ny - start_y)
-        storm_hit = intersects_storm(start_x, start_y, nx, ny, storms)
+        seg_x = nx - start_x
+        seg_y = ny - start_y
+        seg_sq = seg_x * seg_x + seg_y * seg_y
+        # Inlined exact segment-circle tests (same math as helpers, avoids call overhead in hot loop).
+        storm_hit = False
+        for s in storms:
+            rr = float(s["radius"])
+            if seg_sq <= 1e-12:
+                dx = float(s["x"]) - start_x
+                dy = float(s["y"]) - start_y
+                hit = dx * dx + dy * dy <= rr * rr
+            else:
+                tt = ((float(s["x"]) - start_x) * seg_x + (float(s["y"]) - start_y) * seg_y) / seg_sq
+                if tt < 0.0:
+                    tt = 0.0
+                elif tt > 1.0:
+                    tt = 1.0
+                dx = float(s["x"]) - (start_x + tt * seg_x)
+                dy = float(s["y"]) - (start_y + tt * seg_y)
+                hit = dx * dx + dy * dy <= rr * rr
+            if hit:
+                storm_hit = True
+                break
         nfz_hit = None
         for z in active_nfzs:
             if z.get("status", "ACTIVE") != "ACTIVE":
                 continue
-            if segment_intersects_circle(start_x, start_y, nx, ny, float(z["x"]), float(z["y"]), float(z["radius"])):
+            rr = float(z["radius"])
+            if seg_sq <= 1e-12:
+                dx = float(z["x"]) - start_x
+                dy = float(z["y"]) - start_y
+                hit = dx * dx + dy * dy <= rr * rr
+            else:
+                tt = ((float(z["x"]) - start_x) * seg_x + (float(z["y"]) - start_y) * seg_y) / seg_sq
+                if tt < 0.0:
+                    tt = 0.0
+                elif tt > 1.0:
+                    tt = 1.0
+                dx = float(z["x"]) - (start_x + tt * seg_x)
+                dy = float(z["y"]) - (start_y + tt * seg_y)
+                hit = dx * dx + dy * dy <= rr * rr
+            if hit:
                 nfz_hit = z
                 break
         spec = DRONE_SPECS.get(drone.get("drone_class", "SCOUT"), DRONE_SPECS["SCOUT"])
@@ -873,9 +1457,14 @@ class SkyFleetController:
         storms_fc = self.forecast_storms(state, horizon)
         power_fc = self.forecast_hub_power(state, horizon)
         by_tick: dict[int, dict] = {}
+        max_wind_drift = 0.0
         for ft, storms in storms_fc["storms_by_tick"].items():
+            wind_row = storms_fc["wind_by_tick"][ft]
+            drift = WIND_DRIFT_FACTOR * math.hypot(float(wind_row.get("vx", 0.0)), float(wind_row.get("vy", 0.0)))
+            if drift > max_wind_drift:
+                max_wind_drift = drift
             by_tick[ft] = {
-                "wind": storms_fc["wind_by_tick"][ft],
+                "wind": wind_row,
                 "storms": storms,
                 "danger_storms": self._danger_storms(storms),
                 "nfzs": self._active_nfzs_at(state, ft),
@@ -888,6 +1477,10 @@ class SkyFleetController:
             "nfz_known": [dict(z) for z in state.get("no_fly_zones", [])],
             "blackouts": power_fc["known_blackouts"],
             "hubs": state.get("hubs") or self.hub_list,
+            "max_wind_drift": max_wind_drift,
+            # Raw forecast objects are reused by the M3 env builder in decide().
+            "storms_forecast": storms_fc,
+            "hub_power_forecast": power_fc,
         }
 
     def _danger_storms(self, storms: list[dict]) -> list[dict]:
@@ -1297,17 +1890,28 @@ class SkyFleetController:
         min_battery = cur["battery"]
         min_battery_tick = t
         below_reserve = False
+        plan_order_keys = sorted(plan_orders.keys())
+        storms_by_tick = storms_fc["storms_by_tick"]
+        wind_by_tick = storms_fc.get("wind_by_tick", {})
 
         for i in range(n):
             if cur["crashed"]:
                 break
             tick = t + i
-            storms = storms_fc["storms_by_tick"][tick]
+            storms = storms_by_tick[tick]
             if conservative:
                 storms = self._danger_storms(storms)
-            wx, wy = self.wind_at(state, tick)
-            active_nfzs = self._active_nfzs_at(state, tick) if nfz_by_tick is None else nfz_by_tick[tick]
-            for oid in sorted(plan_orders):
+            wind_row = wind_by_tick.get(tick)
+            if wind_row is None:
+                wx, wy = self.wind_at(state, tick)
+            else:
+                wx = float(wind_row.get("vx", 0.0))
+                wy = float(wind_row.get("vy", 0.0))
+            if nfz_by_tick is None:
+                active_nfzs = self._active_nfzs_at(state, tick)
+            else:
+                active_nfzs = nfz_by_tick[tick]
+            for oid in plan_order_keys:
                 o = plan_orders[oid]
                 if o["status"] in ("AVAILABLE", "LOADED") and tick > int(o["expire_tick"]):
                     o["status"] = "EXPIRED"
@@ -1501,12 +2105,16 @@ class SkyFleetController:
         )
 
     def _task_utility(self, task_eval: dict, order_evals: dict, state: dict) -> float:
+        """Value-per-tick decision utility (Q4): value numerator over full mission cycle time."""
         order_ids = [str(o) for o in task_eval.get("order_ids", [])]
         core = 0.0
         for oid in order_ids:
             val = order_evals.get(oid)
             if val is not None:
                 core += self._order_core_utility(val)
+        drone_id = str(task_eval.get("drone_id", ""))
+        if drone_id and self._seek.get(drone_id) in order_ids:
+            core *= self.M3_TARGET_BONUS
         battery_used = float(task_eval.get("battery_used", 0.0))
         mission_ticks = float(task_eval.get("mission_ticks", 0.0))
         useful_work = float(task_eval.get("useful_work", 0.0))
@@ -1522,22 +2130,46 @@ class SkyFleetController:
                 tight = max(0.0, self.M3_TIGHT_RESERVE_BUFFER - max(0.0, slack))
                 risk_penalty += self.M3_TIGHT_RESERVE_PENALTY * (tight / self.M3_TIGHT_RESERVE_BUFFER)
         coverage_bonus = self.M3_COVERAGE_BONUS * num_orders if task_eval.get("under_coverage", True) else 0.0
-        utility = (
+
+        precharge_ticks = float(task_eval.get("precharge_ticks", 0.0))
+        return_ticks = task_eval.get("return_ticks")
+        recharge_ticks = task_eval.get("recharge_ticks")
+        if return_ticks is None:
+            return_ticks = 0.0
+        if recharge_ticks is None:
+            recharge_ticks = float(math.ceil(max(0.0, battery_used) / CHARGE_RATE_PER_TICK))
+        cycle_ticks = max(
+            1.0,
+            mission_ticks
+            + precharge_ticks
+            + self.M3_CYCLE_RETURN_WEIGHT * float(return_ticks)
+            + self.M3_CYCLE_RECHARGE_WEIGHT * float(recharge_ticks),
+        )
+        numerator = (
             self.M3_CORE_WEIGHT * core
-            - self.M3_BATTERY_WEIGHT * battery_used
-            - self.M3_TIME_WEIGHT * mission_ticks
             + self.M3_USEFUL_WORK_WEIGHT * useful_work
             + coverage_bonus
             - risk_penalty
         )
-        return utility
+        return numerator / cycle_ticks
 
-    def _build_plan_env(self, state: dict) -> dict:
+    def _build_plan_env(self, state: dict, precomputed_hazards: dict | None = None) -> dict:
         t = int(state.get("tick", 0))
         max_ticks = int(state.get("max_ticks", self.max_ticks))
         horizon = max(0, min(self.M3_PLAN_HORIZON, max_ticks - 1 - t))
-        storms_fc = self.forecast_storms(state, horizon)
-        power_fc = self.forecast_hub_power(state, horizon)
+        storms_fc = None
+        power_fc = None
+        if isinstance(precomputed_hazards, dict):
+            storms_fc = precomputed_hazards.get("storms_forecast")
+            power_fc = precomputed_hazards.get("hub_power_forecast")
+            if isinstance(storms_fc, dict) and storms_fc.get("start_tick") != t:
+                storms_fc = None
+            if isinstance(power_fc, dict) and power_fc.get("start_tick") != t:
+                power_fc = None
+        if storms_fc is None:
+            storms_fc = self.forecast_storms(state, horizon)
+        if power_fc is None:
+            power_fc = self.forecast_hub_power(state, horizon)
         hubs = sorted([dict(h) for h in (state.get("hubs") or self.hub_list)], key=lambda h: str(h.get("id")))
         hub_map = {str(h["id"]): h for h in hubs}
         orders = state.get("orders", [])
@@ -1624,36 +2256,47 @@ class SkyFleetController:
         spec = DRONE_SPECS.get(dclass, DRONE_SPECS["SCOUT"])
         max_speed = float(drone.get("max_speed", spec["max_speed"]))
         payload_w = float(drone.get("payload_weight", 0.0))
+        map_size = self.map_size
+        storms_by_tick = env["storms_forecast"].get("storms_by_tick", {})
+        wind_by_tick = env["storms_forecast"].get("wind_by_tick", {})
+        nfz_by_tick = env.get("active_nfzs_by_tick", {})
+        state_storms = state.get("storms", [])
+        state_wind = state.get("wind")
 
         def append_move(tx: float, ty: float) -> None:
             nonlocal x, y
             cur_tick = t + len(actions)
-            storms = env["storms_forecast"].get("storms_by_tick", {}).get(cur_tick)
+            storms = storms_by_tick.get(cur_tick)
             if storms is None:
-                storms = state.get("storms", [])
-            wdict = env["storms_forecast"].get("wind_by_tick", {}).get(cur_tick)
+                storms = state_storms
+            wdict = wind_by_tick.get(cur_tick)
             if wdict is None:
                 wx, wy = self.wind_at(state, cur_tick)
-                wdict = {"vx": wx, "vy": wy}
-            if cur_tick == t:
-                sw = state.get("wind") or wdict
-                wdict = {
-                    "vx": float(sw.get("vx", wdict.get("vx", 0.0))),
-                    "vy": float(sw.get("vy", wdict.get("vy", 0.0))),
-                }
-            active_nfzs = env.get("active_nfzs_by_tick", {}).get(cur_tick)
+                wvx, wvy = float(wx), float(wy)
+            else:
+                wvx, wvy = float(wdict.get("vx", 0.0)), float(wdict.get("vy", 0.0))
+            if cur_tick == t and state_wind:
+                wvx = float(state_wind.get("vx", wvx))
+                wvy = float(state_wind.get("vy", wvy))
+            active_nfzs = nfz_by_tick.get(cur_tick)
             if active_nfzs is None:
                 active_nfzs = self._active_nfzs_at(state, cur_tick)
             storm_start = False
             for s in storms:
-                if math.hypot(x - float(s["x"]), y - float(s["y"])) <= float(s["radius"]):
+                rr = float(s["radius"])
+                ddx = x - float(s["x"])
+                ddy = y - float(s["y"])
+                if ddx * ddx + ddy * ddy <= rr * rr:
                     storm_start = True
                     break
             nfz_start = False
             for z in active_nfzs:
                 if z.get("status", "ACTIVE") != "ACTIVE":
                     continue
-                if math.hypot(x - float(z["x"]), y - float(z["y"])) <= float(z["radius"]):
+                rr = float(z["radius"])
+                ddx = x - float(z["x"])
+                ddy = y - float(z["y"])
+                if ddx * ddx + ddy * ddy <= rr * rr:
                     nfz_start = True
                     break
             eff_speed = max_speed
@@ -1668,13 +2311,13 @@ class SkyFleetController:
                 step = min(dist, eff_speed)
                 ux = dx / dist
                 uy = dy / dist
-                nx = x + ux * step + WIND_DRIFT_FACTOR * float(wdict.get("vx", 0.0))
-                ny = y + uy * step + WIND_DRIFT_FACTOR * float(wdict.get("vy", 0.0))
+                nx = x + ux * step + WIND_DRIFT_FACTOR * wvx
+                ny = y + uy * step + WIND_DRIFT_FACTOR * wvy
             else:
-                nx = x + WIND_DRIFT_FACTOR * float(wdict.get("vx", 0.0))
-                ny = y + WIND_DRIFT_FACTOR * float(wdict.get("vy", 0.0))
-            x = max(0.0, min(self.map_size, nx))
-            y = max(0.0, min(self.map_size, ny))
+                nx = x + WIND_DRIFT_FACTOR * wvx
+                ny = y + WIND_DRIFT_FACTOR * wvy
+            x = max(0.0, min(map_size, nx))
+            y = max(0.0, min(map_size, ny))
             actions.append({"type": "MOVE", "x": float(tx), "y": float(ty)})
 
         if hub is not None:
@@ -1787,10 +2430,47 @@ class SkyFleetController:
         mission_ticks = finish_tick - t + 1
         battery_used = max(0.0, float(drone.get("battery", 0.0)) - float(plan.get("final", {}).get("battery", 0.0)))
         storm_ticks = int(plan.get("storm_exposure_ticks", 0))
+
+        # Value-per-tick cycle cost (Q4): return-to-hub + recharge after the last drop.
+        spec = DRONE_SPECS.get(str(drone.get("drone_class", "SCOUT")), DRONE_SPECS["SCOUT"])
+        max_speed = max(1.0, float(drone.get("max_speed", spec["max_speed"])))
+        return_ticks = 0
+        delivered_orders = [o for o in order_list if str(o.get("id")) in deliver_ticks]
+        if delivered_orders:
+            last_o = max(delivered_orders, key=lambda o: (deliver_ticks[str(o.get("id"))], str(o.get("id"))))
+            power_row = env.get("hub_power_forecast", {}).get("status_by_tick", {}).get(finish_tick, {})
+            hubs_for_return = list(env.get("hubs", []))
+            powered = [h for h in hubs_for_return if power_row.get(str(h.get("id")), "ONLINE") != "OUTAGE"]
+            if powered:
+                hubs_for_return = powered
+            if hubs_for_return:
+                d_back = min(
+                    distance(
+                        float(last_o.get("x", 0.0)),
+                        float(last_o.get("y", 0.0)),
+                        float(h.get("x", 0.0)),
+                        float(h.get("y", 0.0)),
+                    )
+                    for h in hubs_for_return
+                )
+                return_ticks = int(math.ceil(max(0.0, d_back - HUB_DOCK_RADIUS) / max_speed))
+        recharge_ticks = int(math.ceil(max(0.0, battery_used) / CHARGE_RATE_PER_TICK))
+        precharge_ticks = 0
+        if self._hub_at(float(drone.get("x", 0.0)), float(drone.get("y", 0.0)), env.get("hubs", [])) is not None:
+            needed_energy = battery_used + reserve_margin
+            precharge_ticks = int(
+                math.ceil(max(0.0, needed_energy - float(drone.get("battery", 0.0))) / CHARGE_RATE_PER_TICK)
+            )
+
         task_eval = {
+            "drone_id": str(drone.get("id", "")),
             "order_ids": order_ids,
             "battery_used": battery_used,
             "mission_ticks": mission_ticks,
+            "return_ticks": return_ticks,
+            "recharge_ticks": recharge_ticks,
+            "precharge_ticks": precharge_ticks,
+            "finish_tick": finish_tick,
             "useful_work": useful_work,
             "under_coverage": bool(env.get("under_coverage", True)),
             "storm_exposure_ticks": storm_ticks,
@@ -1821,6 +2501,9 @@ class SkyFleetController:
             "reserve_margin": reserve_margin,
             "finish_tick": finish_tick,
             "mission_ticks": mission_ticks,
+            "return_ticks": return_ticks,
+            "recharge_ticks": recharge_ticks,
+            "precharge_ticks": precharge_ticks,
             "useful_work": useful_work,
             "storm_exposure_ticks": storm_ticks,
             "grace_count": grace_count,
@@ -2205,11 +2888,16 @@ class SkyFleetController:
                 used_orders.add(str(oid))
         return selected, used_orders
 
-    def _plan_assignments(self, state: dict) -> dict:
+    def _plan_assignments(
+        self,
+        state: dict,
+        include_loaded_cargo: bool = True,
+        precomputed_hazards: dict | None = None,
+    ) -> dict:
         plan_tick = int(state.get("tick", 0))
         if self._assignment_tick is None or self._assignment_tick != plan_tick:
             self._assignment_version += 1
-        env = self._build_plan_env(state)
+        env = self._build_plan_env(state, precomputed_hazards=precomputed_hazards)
         env["plan_version"] = self._assignment_version
         active_drones = env["active_drones"]
         candidates_by_drone: dict[str, list[dict]] = {}
@@ -2218,6 +2906,10 @@ class SkyFleetController:
             did = str(drone.get("id"))
             cargo = [str(x) for x in drone.get("cargo", [])]
             if cargo:
+                if not include_loaded_cargo:
+                    # The safety executor finishes loaded cargo first; M3 only assigns empty drones.
+                    candidates_by_drone[did] = []
+                    continue
                 stats["generated"] += 1
                 stats["evaluated"] += 1
                 ev = self._evaluate_cargo_task(drone, state, env)
@@ -2249,6 +2941,18 @@ class SkyFleetController:
                         }
                     ]
             else:
+                max_b = float(drone.get("max_battery", 0.0))
+                at_hub = self._hub_at(
+                    float(drone.get("x", 0.0)), float(drone.get("y", 0.0)), env.get("hubs", [])
+                ) is not None
+                low_at_hub = (
+                    at_hub
+                    and max_b > 0.0
+                    and float(drone.get("battery", 0.0)) / max_b < self.M3_SKIP_LOW_BATTERY_FRACTION
+                )
+                if low_at_hub:
+                    candidates_by_drone[did] = []
+                    continue
                 cand_list, cstats = self._generate_candidates(drone, state, env, set())
                 candidates_by_drone[did] = cand_list
                 for key in stats:
@@ -2269,6 +2973,24 @@ class SkyFleetController:
         assigned_sorted = {oid: assigned_orders[oid] for oid in sorted(assigned_orders.keys())}
         available_ids = {str(o.get("id")) for o in env["visible_available"]}
         unassigned = sorted(available_ids - set(assigned_sorted.keys()))
+        ranked_order_choices: dict[str, list[list[str]]] = {}
+        for did in sorted(candidates_by_drone.keys()):
+            ordered = sorted(
+                candidates_by_drone[did],
+                key=lambda c: (-float(c.get("utility", 0.0)), tuple(str(x) for x in c.get("order_ids", []))),
+            )
+            choices: list[list[str]] = []
+            seen_choice: set[tuple[str, ...]] = set()
+            for cand in ordered:
+                ids = [str(x) for x in cand.get("order_ids", [])]
+                if not ids:
+                    continue
+                key = tuple(ids)
+                if key in seen_choice:
+                    continue
+                seen_choice.add(key)
+                choices.append(ids)
+            ranked_order_choices[did] = choices
         plan = {
             "tick": int(env.get("tick", 0)),
             "plan_version": self._assignment_version,
@@ -2276,6 +2998,7 @@ class SkyFleetController:
             "assigned_orders": assigned_sorted,
             "unassigned_orders": unassigned,
             "candidate_stats": stats,
+            "ranked_order_choices": ranked_order_choices,
         }
         self._assignment = plan
         self._assignment_tick = int(env.get("tick", 0))
