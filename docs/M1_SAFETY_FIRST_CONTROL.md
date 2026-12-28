@@ -14,9 +14,13 @@ Related docs:
 
 ## 1. What M1 added
 
-All changes are inside `SkyFleetController` in `bot.py`:
+All changes are inside `SkyFleetController` in `bot.py`.
 
-- **`decide(state)`** now runs the M1 safety-first pipeline:
+> **Merge note (updated dev):** the updated `dev` branch added its own forecast-driven safety controller and tests (`tests/test_forecasts.py`). To keep teammates' work untouched, the active public `decide(state)` is now **their implementation**. The complete M1 executor is preserved alongside it as `_m1_decide(state)` with all `_m1_*` helpers/constants at the bottom of `SkyFleetController`; no teammate methods were modified. `_m1_decide` stays available as the M1 reference/safety path and is tested separately in `local_tests/`.
+
+### M1 executor (`_m1_decide`) pipeline
+
+- **`_m1_decide(state)`** runs the M1 safety-first pipeline:
   1. Call the every-tick M3 planner `_plan_assignments(state)` fresh from live `state` (guarded by `try/except Exception` with safe fallback).
   2. Convert the assigned per-drone task (`pickup_deliver`, `deliver_cargo`, `charge`, `idle`) into a desired one-tick action via a per-drone state-machine helper (`_m1_task_action`).
   3. Apply reactive safety overrides (`_m1_apply_safety`) before emitting anything.
@@ -92,9 +96,9 @@ py -B local_tests/test_m1_units.py
 
 ---
 
-## 4. Benchmark results (M1)
+## 4. Benchmark results
 
-`py -B run.py --all --no-snapshots`:
+### Preserved M1 executor (`_m1_decide`)
 
 | Scenario | Score | Deliveries | Crashes | NFZ | Invalid | CPU (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -104,14 +108,28 @@ py -B local_tests/test_m1_units.py
 | `pub_04_frontier_relay` | 222.25 | 9/145 | 0 | 0 | 0 | 2218.8 |
 | **Round (0.70 Avg + 0.30 Min)** | **239.31** | Avg 246.62 | Min 222.25 | | | |
 
-Starter baseline was `151.51` round (`200.95 / 176.90 / 215.88 / 100.22`) with 8–10 crashes per map. M1 improves every map and reaches **0 crashes / 0 NFZ / 0 invalid** on all public maps.
+Starter baseline was `151.51` round (`200.95 / 176.90 / 215.88 / 100.22`) with 8–10 crashes per map. `_m1_decide` reaches **0 crashes / 0 NFZ / 0 invalid** on all public maps.
 
-`py -B run.py --check --all`: **PASS** for AST security, draft validation, timing, and determinism (max tick wall ≈ 23 ms, total decide CPU ≈ 1.3–2.2 s).
+### Merged active controller (`decide`, updated dev)
+
+`py -B run.py --all --no-snapshots` / `local_tests/test_m1_safety.py` on merged branch:
+
+| Scenario | Score | Deliveries | Crashes | NFZ | Invalid | CPU (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pub_01_valley_ops` | 549.41 | 81/145 | 0 | 0 | 0 | ~1453 |
+| `pub_02_gale_corridor` | 545.41 | 88/155 | 0 | 0 | 0 | ~2234 |
+| `pub_03_cold_chain_surge` | 517.46 | 92/160 | 0 | 0 | 0 | ~1516 |
+| `pub_04_frontier_relay` | 495.49 | 54/145 | 0 | 0 | 0 | ~3625 |
+| **Round** | **517.51** | | | | | |
+
+`py -B run.py --check --all`: **PASS** for AST security, draft validation, timing, and determinism. Teammate forecast tests: `py -B -m unittest tests.test_forecasts -v` → 10/10 PASS.
 
 ---
 
 ## 5. Integration notes / next steps
 
+- Merge with updated `dev` keeps teammates' `decide()`, safety layer, forecast fixes, M3 planner, and tests unchanged.
+- M1 additions live in their own section at the bottom of `SkyFleetController`; `_m1_decide` and `_m1_*` helpers are additive and isolated from teammate code.
 - M1 consumes the existing M3 task contract (`mode`, `order_ids`, `steps`, predicted fields) without changing it.
 - Forecast/M3 owners can continue changing internals as long as their public method signatures/contracts stay compatible; M1 only calls:
   - `_plan_assignments(state)`
