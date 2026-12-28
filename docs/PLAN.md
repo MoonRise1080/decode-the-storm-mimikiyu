@@ -8,7 +8,7 @@ Related docs:
 - [`API_REFERENCE.md`](API_REFERENCE.md) — exact schemas/actions/sandbox
 - [`RULES_AND_SCORING.md`](RULES_AND_SCORING.md) — physics & scoring rules
 - [`../FORECASTS.md`](../FORECASTS.md) — detailed forecast/prediction layer spec
-- [`../UPDATE-TICKS.md`](../UPDATE-TICKS.md) — dated update log (append after every meaningful change)
+- [`../ASSIGNMENT-&-SCORING.md`](../ASSIGNMENT-&-SCORING.md) — detailed M3 assignment & scoring plan
 
 ---
 
@@ -51,11 +51,11 @@ SkyFleetController
 └── decide(state)
     ├── 1. Observation ingest + state tracking (every tick)
     │      detect transitions: warnings/outages/surge phases/new orders/expiries/own cargo
-    ├── 2. Forecast refresh (every tick cheap; full plan refresh on schedule/events)
+    ├── 2. Forecast refresh (every tick)
     │      wind_at, storm forecast, surge radius, hub power timeline, hazard timeline
-    ├── 3. Decision layers
-    │      a. Global mission assignment / task allocation (heavy, periodic + event-driven)
-    │      b. Per-drone committed task state machine (every tick)
+    ├── 3. Decision layers (every tick)
+    │      a. Global mission assignment / task allocation (full re-scoring/re-assignment every tick)
+    │      b. Per-drone task execution state machine (every tick)
     │      c. Reactive safety overrides (every tick): battery/crash, storm/NFZ, invalid-action guard
     └── 4. Emit valid actions list (exactly one per active drone; deterministic order)
 ```
@@ -83,7 +83,7 @@ Candidate scoring for assigning an order to a drone (forecast-driven, §FORECAST
 - Payload batching: allow multiple orders from same hub if their destinations are compatible and total weight ≤ `max_payload` (heavier payload increases drain `0.12/kg`; profit trade-off).
 - Feasibility hard gate: battery reserve, can reach pickup hub, can deliver before expiry, return/charge viability, weight ≤ `max_payload`, hazard safety.
 - Urgency/deadline ordering: prioritize CRITICAL/URGENT near deadline and grace-window salvage (`50%`) only when no on-time higher-value option.
-- Matching approach: greedy by best marginal score per drone/order plus local improvement/regret; bounded top-K candidates per drone for CPU. Recompute globally every `~5–10` ticks + event-triggered re-plan; active drones re-evaluate target feasibility each tick.
+- Matching approach: greedy by best marginal score per drone/order plus local improvement/regret; bounded top-K candidates per drone for CPU. **Every tick:** recompute forecasts, candidate mission evaluations, order scoring, and fleet-wide assignment from live `state` (no periodic/event-gated stale plans); all tasks/actions for that tick derive from the fresh assignment.
 
 ### 3.3 Per-drone execution state machine (every tick)
 - If cargo has deliverable orders and within `DELIVERY_RADIUS=20` → `DELIVER` (one order per tick, prioritize urgent/expiring/critical; ensure valid).
@@ -112,23 +112,22 @@ Candidate scoring for assigning an order to a drone (forecast-driven, §FORECAST
 
 ## 4. Tick update architecture & cadence
 
-**Principle:** actions and safety are per-tick; expensive global computation is periodic + event-driven.
+**Principle:** **everything updates every tick.** Every `decide(state)` call performs the full observation ingest, forecast refresh, scoring, fleet-wide assignment/re-optimization, execution, and safety validation from the current live `state`.
 
 | Cadence | Work |
 |---|---|
-| **Every tick** (mandatory) | Ingest state; track transitions/events; refresh cheap wind/storm/surge local forecast; run per-drone committed task execution; reactive safety overrides; produce one deterministic valid action per active drone; battery/storm/NFZ checks. |
-| **Every tick (cheap detect)** | Detect events: new orders spawn, order expiry near, warnings (`WARNING`/`ACTIVE`/`OUTAGE`), `CALM→WARNING→SURGE`, recon zone active/expired, wind change point, drone delivered/loaded/charged/depleted, pad state changes. |
-| **Every 5–10 ticks** | Full fleet-wide re-assignment/re-optimization; refresh mission/energy plans and candidate scores; rebalance chargers/roles/recon routing. |
-| **Event-driven immediately** | Re-plan on new high-value order, order about to expire, battery below threshold, drone finished task, storm surge warning/surge start, NFZ/blackout warning/start/end, recon zone becomes active/unlocked, substantial wind change, predicted plan infeasible. |
-| **Tick 0 / `__init__`** | Draft fleet, precompute static hub distances, cache maps, parse all recon zones/all initial hazards/warnings. |
+| **Every tick — observation & state** | Ingest `state`; detect/use all current changes immediately: new orders spawned, order expiry/missed deadlines, warnings (`WARNING`/`ACTIVE`/`OUTAGE`), `CALM→WARNING→SURGE`, recon zone active/expired/scanned, wind changes, drone delivered/loaded/charged/depleted/crashed, cargo/payload/battery/pad state changes. |
+| **Every tick — forecasts** | Refresh all forecasts from live state: `wind_at`, storm positions + surge radii/phases, hub power timeline, hazard timelines, charge/pad schedule, recon scan opportunities, drone plan battery/trajectory models. Forecasts are computed once per tick and reused by assignment/safety. |
+| **Every tick — assignment & scoring** | Re-evaluate candidate missions, forecast order values (deadline/freshness/SLA/early bonus), payload batching, and fleet-wide matching from scratch using current forecasts/orders/drones. Produce a fresh per-drone task plan for this tick; no stale plan carried across ticks. |
+| **Every tick — execution & safety** | Convert fresh per-drone task plan into one valid action per active drone; apply reactive safety overrides (battery reserve/crash guard, storm/NFZ segment checks, invalid-action guard); deterministic ordering; return plain `list`. |
+| **Tick 0 / `__init__`** | Draft fleet, precompute static hub distances/maps, parse all recon zones/initial hazards/warnings. |
 
-Rationale: `decide()` must emit per-tick actions (no persistent waypoints; omitted drones idle/hover), speeds/windows are smaller than 10 ticks, strict per-tick crash rules, storm drift and warnings change within ≤10–15 ticks, events occur on arbitrary ticks. See update log `UPDATE-TICKS.md` for changes to this schedule and measured results.
+Rationale: `decide()` must emit per-tick actions (no persistent waypoints; omitted drones idle/hover), speeds/windows are smaller than 10 ticks, strict per-tick crash rules, storm drift and warnings change within ≤10–15 ticks, events occur on arbitrary ticks, and order/cargo/battery/pad states can change every tick. Per-tick replanning avoids stale assignments and reacts to every spawn/expiry/hazard transition immediately.
 
-### State tracking between heavier replans
-- Keep per-drone `committed_task` (`order_ids`, target hub/point, mode), `plan_version`/`plan_tick`.
-- Recompute global plan at cadence boundary or invalidate immediately on trigger events.
-- Between global plans, each tick verify committed task still valid (order still available/not expired, majority cargo unchanged, reachable, safe); trigger local re-plan otherwise.
-- CPU budget: target well below limits (e.g., average < 10–20 ms/tick; single tick < 100 ms) with top-K candidate pruning and cached geometry.
+### Per-tick planning state & performance
+- Each tick runs the full planning pipeline and produces `self._assignment` for **that tick only** (with `plan_version`/`plan_tick` for debugging); next tick recomputes everything from live state.
+- No periodic cadence and no deferred/event-gated replan: every change is naturally consumed on the next (every) tick. Optional checks still validate emitted actions/tasks every tick.
+- CPU budget: must stay well below limits (average `< 125 ms/tick`, total `decide ≤ 30 s`, single tick `≤ 2 s`); target much lower (e.g., average 10–30 ms/tick, worst tick < 100–200 ms) via top-K candidate pruning, within-tick cached forecasts/env, and bounded batch evaluations.
 
 ---
 
@@ -137,7 +136,7 @@ Rationale: `decide()` must emit per-tick actions (no persistent waypoints; omitt
 **M0 — Setup & baseline (done when baseline measured)**
 - Read docs/engine; record starter scores via `py run.py --all`.
 - Verify commands and `--check` on starter.
-- Maintain `FORECASTS.md`, `PLAN.md`, `UPDATE-TICKS.md`.
+- Maintain `FORECASTS.md`, `PLAN.md`, `ASSIGNMENT-&-SCORING.md`.
 
 **M1 — Safety-first control skeleton**
 - Implement `decide()` architecture skeleton with state machine and strict valid-action guard.
@@ -151,7 +150,7 @@ Rationale: `decide()` must emit per-tick actions (no persistent waypoints; omitt
 
 **M3 — Assignment & scoring**
 - Order scoring with deadline/freshness/SLA/early bonus; payload batching; urgency prioritization; grace salvage; capacity-aware matching (top-K).
-- Reassignment cadence 5–10 ticks + event triggers.
+- **Reassignment every tick** from live state/forecasts (no periodic interval or event-gated staleness); bounded top-K scoring keeps per-tick cost within budget.
 - Goal: major gains in delivery_value/ontime_sla/early_bonus.
 
 **M4 — Adaptive fleet drafting**
@@ -169,7 +168,7 @@ Rationale: `decide()` must emit per-tick actions (no persistent waypoints; omitt
 - Determinism & timing checks repeatedly; remove slow paths; verify CPU single tick.
 
 **M7 — Finalization**
-- Final `--check --all`; copy to `<team_code>.py`; record scores in `UPDATE-TICKS.md`; prepare video walkthrough notes (replay with debug labels, presentation mode).
+- Final `--check --all`; copy to `<team_code>.py`; record benchmark scores/results in the planning docs; prepare video walkthrough notes (replay with debug labels, presentation mode).
 
 ---
 
@@ -177,13 +176,13 @@ Rationale: `decide()` must emit per-tick actions (no persistent waypoints; omitt
 
 1. Fleet mix: balanced vs runner-heavy vs heavy-heavy vs scout-heavy per budget; measure Avg/Min and coverage/energy.
 2. Assignment: greedy immediate reward vs forecast reward × on-time probability vs batching-heavy; measure delivery/SLA/early bonus.
-3. Cadence: global replan every 5 vs 10 ticks + events; measure score and CPU.
+3. Cadence: verify full every-tick replanning score and CPU; compare top-K/pruning/caching strategies to keep per-tick cost low (no periodic cadence).
 4. Charging strategy: fixed battery threshold vs forecast mission-energy threshold; before-blackout top-up; pad-aware hub choice.
 5. Recon: always scan vs scan only when near/valuable; SCOUT vs RUNNER scan; timing effect on hidden orders.
 6. Relay usefulness threshold; perishable special handling vs general weighting.
 7. Battery reserve margin: 1–5% effects on crashes vs efficiency.
 
-Record every experiment result and decision in `UPDATE-TICKS.md`.
+Record every experiment result and decision in the planning docs.
 
 ---
 
@@ -194,8 +193,8 @@ Record every experiment result and decision in `UPDATE-TICKS.md`.
 | Crash from strict battery rule / rounding | Mission feasibility simulation + reserve margin; per-tick battery safety override; verify exact drain formula incl. wind drift `actual_dist`, storm `2.4×`, NFZ `+6`. |
 | Invalid actions / non-list return | Central validator before append; deterministic builders; guard every state precondition; always return `list`. |
 | Hidden scenario generalization | Only config/state-driven logic; no hardcoded IDs/coords; test synthetic configs (don't edit `scenarios/` or `skyfleet/`). |
-| CPU overrun on 14 drones × 205 orders | Top-K pruning, cache static distances, O(1) forecasts per candidate cache, periodic heavy replan + event triggers. |
-| Stale plan between replans | Per-tick task validity check and event invalidation. |
+| CPU overrun on 14 drones × 205 orders under every-tick replanning | Top-K pruning, cache static distances, compute forecasts/env once per tick and reuse across candidates, bounded batch evaluations; profile per-tick worst case. |
+| Stale/inconsistent plan | Plan is recomputed every tick from live state/forecasts; per-tick task/action validity checks still validate every emitted action. |
 | Reed/blackout/NFZ cornered | Conservative hazard envelopes (surge `target_radius`), multiple powered hub alternatives, early warnings. |
 | Hidden order deadlines anchored to scan tick | Pre-position early; monitor scan window; scan only when route feasible; evaluate remaining horizon. |
 | Determinism failure | fixed RNG seed, ID tie-breakers, sorted iteration, no set-order dependence. |
@@ -203,7 +202,7 @@ Record every experiment result and decision in `UPDATE-TICKS.md`.
 ---
 
 ## 8. Verification checklist (each milestone)
-- `py run.py --all` — record per-scenario breakdown + round score in `UPDATE-TICKS.md`.
+- `py run.py --all` — review per-scenario breakdown + round score and record results in planning docs.
 - `py run.py --check --all` — security, draft validity, timing, determinism all pass.
 - Manual replay check `--scenario <id> --view` for edge behavior (crashes, violations, wasted energy, idle drones).
 - Confirm no changes to `skyfleet/` or `scenarios/`; only `bot.py` (and allowed docs/tooling).
