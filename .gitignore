@@ -3,3 +3,6 @@
 viewer/replay.json
 .DS_Store
 Thumbs.db
+local_tests/
+docs/SAMPLE_GALE_CORRIDOR_TICKS.md
+docs/SAMPLE_GALE_CORRIDOR_DRONES.md
