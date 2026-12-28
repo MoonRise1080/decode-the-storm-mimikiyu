@@ -94,7 +94,7 @@ Candidate scoring for assigning an order to a drone (forecast-driven, §FORECAST
 - Stationary actions drain 0 at hub; prefer docking over hovering.
 
 ### 3.4 Reactive safety layer (every tick, highest precedence)
-- **Battery:** compute exact predicted drain for chosen action using current state; if `battery_after < reserve` (`max(2.0, 5% max_battery)` in flight, `10%` when launching from a hub), divert to nearest reachable powered hub with charging capacity; if no powered hub reachable, conserve (dock if able) and avoid crash. Account for wind/NFZ/storm multipliers and payload; remember strict `battery + 1e-6 < drain` crash and airborne `battery <= 0` crash.
+- **Battery:** compute exact predicted drain for chosen action using current state; if `battery_after < reserve` (e.g., `max(1.5, 3–5% max_battery)`), divert to nearest reachable powered hub with charging capacity; if no powered hub reachable, conserve (dock if able) and avoid crash. Account for wind/NFZ/storm multipliers and payload; remember strict `battery + 1e-6 < drain` crash and airborne `battery <= 0` crash.
 - **Storm/NFZ:** check planned segment against predicted storm circles at this tick and radius for this tick using exact `segment_intersects_circle`; avoid NFZ active zones (slow + drain + violation); never emit an action that crosses an active NFZ if a safe alternative exists. If inside storm/NFZ, exit via shortest safe direction; if waiting, avoid being inside at surge expansion.
 - **Invalid-action guard:** only emit actions known valid for current state (drone not crashed, within radii, cargo contains order for DELIVER/UNLOAD, order AVAILABLE at hub for LOAD, total payload ≤ max, coords finite in `[0,1000]`, hub exists, no duplicate actions, return `list` not tuple). Actions execute in fleet list order: arrange `UNLOAD` before downstream `LOAD` same tick if relay.
 - **Determinism:** fixed iteration order over drones/orders/storms (IDs), tie-breakers IDs, no unseeded RNG.
@@ -160,7 +160,7 @@ Rationale: `decide()` must emit per-tick actions (no persistent waypoints; omitt
 **M5 — Advanced mechanics**
 - Recon scan routing/timing/value; hidden order integration after reveal.
 - Relay `UNLOAD`/`LOAD` handoff where useful (battery, faster drone, storm/NFZ cutoff).
-- Blackout-aware charging schedule; pad contention handling; pre-charge during the 15-tick warning (blackouts are usually unknown before it).
+- Blackout-aware charging schedule; pad contention handling; pre-charge before warning.
 - Perishable cold-chain prioritization.
 
 **M6 — Tuning & robustness**
